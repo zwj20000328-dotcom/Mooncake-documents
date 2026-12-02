@@ -598,7 +598,7 @@ endif()
 >
 > **接口不变**：不改 `ObjectStorageAdapter`、`ObjectPutRequest` / `ObjectGetRequest` 与 `DistributedStorageBackend`；读接口保持同步，`Client`/`RealClient` 无需改动。
 >
-> **测试归属**：PR2 自带 §2.7 的适配器级用例；PR3 再补 Client 集成、删除顺序与 miss 自愈用例。
+> **测试归属**：PR2 只保留 9 个核心适配器用例（注册生命周期、写守卫与连续性、单条写、读成功与 miss、`Exists`、Init 守卫、超时释放）；其余 19 个适配器用例与 Client 集成用例放入 PR3（见 §3.6.4）。
 
 ### 2.3 类图
 
@@ -862,64 +862,33 @@ static ErrorCode ToErrorCode(const kv::Status& status, bool is_write);
 - **只有 `PutBatch` 的终态逐项映射传 `true`**——那是唯一能收到 `BATCH_STORE` entry 状态的地方。同一函数里另外两处传 `false`：`StoreAsync` 的提交状态只可能是 `NOT_INITIALIZED` / `INVALID_ARGUMENT` / resolver 错误 / `INTERNAL_ERROR` / `RESOURCE_BUSY`；`waitForCompletion` 的非终态 fan-out 只填 `TIMEOUT` / `IN_PROGRESS` / `CANCELED` 或合成的 `INTERNAL_ERROR`。两者都不可能携带 `ENTRY_*`，在那里用写侧映射是空转。
 - `DeleteBatch` / `GetBatch` / `Exists` 的全部调用点传 `false`。
 
-#### 2.6.1 适配器内部 buffer 注册
+#### 2.6.1 Init 期 arena 与槽位
 
-注册与注销是两个私有成员函数，直接用 `kv_client_`，不引入额外类型：
-
-```cpp
-// 声明（kvclient_object_storage_adapter.h，private 段）
-tl::expected<uint64_t, ErrorCode> RegisterBuffers(void* ptr, size_t size);
-void UnregisterBuffers(const std::vector<uint64_t>& handles);
-
-// 实现（kvclient_object_storage_adapter.cpp）
-// 注册单块 host 内存并返回 handle；handle 在交给 UnregisterBuffers 前保持有效。
-tl::expected<uint64_t, ErrorCode>
-KvClientObjectStorageAdapter::RegisterBuffers(void* ptr, size_t size) {
-    if (ptr == nullptr || size == 0) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    std::vector<kv::MemoryRegion> regions{
-        {kv::MemoryType::HOST, reinterpret_cast<uint64_t>(ptr), size, -1, -1}};
-    std::vector<kv::RegisteredMemory> registered;
-    const auto status = kv_client_->RegisterRegions(regions, registered);
-    if (!status.ok() || registered.size() != 1) {
-        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
-    }
-    return registered[0].handle;
-}
-
-// 批量注销；失败只记日志：SDK 保留该注册，且已无 handle 可重试。
-void KvClientObjectStorageAdapter::UnregisterBuffers(
-    const std::vector<uint64_t>& handles) {
-    for (uint64_t handle : handles) {
-        const auto status = kv_client_->UnregisterRegions({handle});
-        if (!status.ok()) {
-            LOG(WARNING) << "KVClient buffer unregister failed, handle="
-                         << handle << ", error=" << status.message;
-        }
-    }
-}
-```
+**放弃零拷贝**：适配器自持 arena，`Init()` 注册一次，所有 I/O 在槽位上拷贝。完整推导见设计文档 §3.2.1–§3.2.5；这里只列 PR2 要落地的形状。
 
 ```cpp
-struct Completion {
-    bool terminal = false;
-    std::vector<kv::Status> entryStatus;
-};
+// Init()：客户端 Init 之后
+task_timeout_ms_ = cfg.timeoutMs;      // == 0 直接拒绝（无截止则同步等待无界）
+arena_ = AlignedClientBufferAllocator::create(config_.arena_bytes, "");
+std::vector<kv::RegisteredMemory> registered;
+const auto status = kv_client_->RegisterRegions(
+    {{{kv::MemoryType::HOST, (uint64_t)arena_->getBase(), arena_->size(), -1,
+       -1}}}, registered);
+if (!status.ok() || registered.size() != 1) return DFS_SERVICE_UNAVAILABLE;
+arena_handle_ = registered[0].handle;
 ```
 
-约束：
-
-- 请求结构与上层接口均不变：`ObjectPutRequest` / `ObjectGetRequest`、`ObjectStorageAdapter`、`DistributedStorageBackend` 不新增字段或虚函数。
-- `PutBatch` / `GetBatch` 在调用内把已注册 handle 收进局部 `std::vector<uint64_t>`，返回前统一调用 `UnregisterBuffers`；注销失败只记 `LOG(WARNING)`，残留注册由会话结束时的 `Shutdown()` 兜底。
-- 注册失败按项隔离：该项返回错误、不写入 `seen`，不影响同批其他请求。
-- 分段求和直接内联在 `PutBatch` 的逐请求循环中，不单独提供 helper。
-- `PutBatch` 用 `try/catch` 包住注册与提交：异常展开时在 `catch` 中先 `UnregisterBuffers` 再 `throw`，不依赖 RAII。
-- 适配器只在上述两个函数中调用 SDK 的 `RegisterRegions` / `UnregisterRegions`。
-
-> **读路径**：零拷贝读在 §2.6.2.1 的 `GetBatch` 内注册目标 buffer，`LoadAsync` + `waitForCompletion` 同步完成；返回前 `UnregisterBuffers` 注销，buffer 随后可复用。
+- **槽位**：`arena_->allocate(align_up(N, 512))`；写侧 gather iov 并把 padding 清零，读侧先 memset、成功后只拷回 N 字节。
+- **完成**：`WaitForTask` = `Check` 非消费轮询到终态，再 `Wait` 取结果；轮询截止 = `2 × timeoutMs + 1s`。
+- **回收**：`ReclaimBuffers(task_id, slots)` 停用待判定；`ReclaimBuffers(invalid, slots)` 直接隔离。合并成同一个函数，凭 `task_id` 是否有效区分。
+- **`Check` 为真不代表 DMA 静止**：条目为 `TIMEOUT` / `CQE_IO_TIMEOUT` / `IN_PROGRESS` 时，槽位进 `quarantined_`，只在 `Shutdown()` 返回之后释放。
+- **聚合状态是 `PARTIAL_FAILED`**（即使全部条目超时），因此必须逐条读 `entryStatus`；按聚合状态整体映射会落到 `default → INTERNAL_ERROR`。
+- **`> C = 0xFFFF00` 的对象直接拒绝**（`INVALID_PARAMS`），不切分。
+- 请求结构与上层接口不变。
 
 #### 2.6.2 批提交
+
+> ⚠️ 下面的伪代码是「按调用注册、零拷贝」版本，已被 §2.6.1 的 arena 方案取代；实现以设计文档 §3.2.3 为准。
 
 ```cpp
 // 单条入口与 KVCS 一致：Put → PutV → PutBatch。
@@ -1599,16 +1568,40 @@ ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
 
 #### 3.6.4 测试清单
 
-```cpp
-TEST(KvClientAdapter, MakeCacheKeyIsStableAndLittleEndian) { /* T-01 */ }
-TEST(KvClientAdapter, RejectEmptyKeyZeroLengthAndDuplicate) { /* T-02 */ }
-TEST(KvClientAdapter, DirectAndStagedPaths) { /* T-03 */ }
-TEST(KvClientAdapter, RegisterFailureFailsBatch) { /* T-20 */ }
-TEST(KvClientAdapter, TimeoutKeepsHandlesAndStaging) { /* T-08 */ }
-TEST(KvClientAdapter, BufferNotRegisteredFailsSubBatch) { /* T-07 */ }
-TEST(KvClientClient, ValueFirstDeleteOrder) { /* T-17 */ }
-TEST(KvClientClient, RemoveAllAndRegexAreNotSupported) { /* T-18 */ }
-```
+PR2 保留的 9 个核心适配器用例：
+
+| 用例 | 覆盖点 |
+| --- | --- |
+| `RegisterBuffersRegistersAndReleases` | 每请求注册、批末批量注销、handle 进入 `KVBuffer` |
+| `RejectsEmptyKeyZeroLengthAndDuplicate` | 结构守卫与同批去重 |
+| `RejectsNonContiguousSegments` | 切片不连续被拒，零注册零提交 |
+| `SingleEntryUsesBatchPath` | `Put` / `PutV` 走批量路径 |
+| `ReadSucceeds` | 读成功返回请求长度、返回前注销 |
+| `ReadMissIsObjectNotFound` | `ENTRY_KEY_NOT_FOUND` → `OBJECT_NOT_FOUND` |
+| `ExistsReturnsEntryCode` | 命中/未命中按 entry code 判定 |
+| `UninitializedBatchFailsSafely` | 未 Init 时零 SDK 调用 |
+| `WaitTimeoutReleasesBuffers` | 超时后仍注销 handle（失败即断链） |
+
+PR3 承接的 19 个适配器用例（实现不变，仅调整归属）：
+
+| 主题 | 用例 |
+| --- | --- |
+| 删除 | `DeleteSendsStringKeys`、`DeleteEntryFailureIsServiceUnavailable` |
+| 连续切片与注册失败 | `AcceptsContiguousSegments`、`RegisterFailureIsolatesEntry`、`RegisterFailureDoesNotClaimKey`、`UnregisterFailureIsLoggedNotFatal` |
+| 写结果映射 | `WriteTaskErrorMapsAll`、`WriteSubmitFailureKeepsGuardErrors`、`WriteEntryFailureKeepsOtherEntriesAndReleases`、`DeviceCapacityMapsToNoAvailableHandle`、`DeviceBusyIsServiceUnavailable`、`MediaFaultMapsByDataDirection` |
+| 读结果映射 | `ReadSubmitFailureLeavesBufferUntouched`、`ReadTaskErrorMapsAll`、`ReadDataNotExistIsObjectNotFound` |
+| 单条读与覆盖写 | `SingleEntryReadUsesBatchPath`、`OverwriteDoesNotPreDelete` |
+| 查询错误与占位 | `ExistsErrors`、`ListKeysIsUnsupported` |
+
+PR3 新增的 Client 级用例：
+
+| 用例 | 覆盖点 |
+| --- | --- |
+| `ValueFirstDeleteOrder` | kvclient 下先删 value 再删元数据 |
+| `ValueDeleteMissIsSuccess` | value 删除返回 `OBJECT_NOT_FOUND` 仍删除元数据 |
+| `MetadataFailureKeepsValueDeleted` | 元数据删除被 lease 拒绝：value 已删、元数据保留 |
+| `RemoveAllAndRegexAreNotSupported` | 两个接口 `NOT_SUPPORTED`，元数据不变 |
+| `MissReconcileUsesObjectStorage` | 只有对象存储后端、DFS 副本且 tenant 已解析时触发 |
 
 ### 3.7 验收
 
