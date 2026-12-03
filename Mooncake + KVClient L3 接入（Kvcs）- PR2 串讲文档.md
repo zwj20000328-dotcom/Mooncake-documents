@@ -773,6 +773,8 @@ results[i] =
 
 ## 2.12 注册转发与 GPU arena
 
+### 2.12.1 转发链
+
 [client_service.cpp:4557-4568](../Mooncake/mooncake-store/src/client_service.cpp#L4557-L4568)
 
 ```cpp
@@ -790,7 +792,39 @@ tl::expected<void, ErrorCode> Client::UnregisterDfsMemory(void* ptr) {
 }
 ```
 
-[client_service.cpp:3121-3166](../Mooncake/mooncake-store/src/client_service.cpp#L3121-L3166)
+[distributed_storage_backend.h:88-98](../Mooncake/mooncake-store/include/storage/distributed/distributed_storage_backend.h#L88-L98) → [kvclient_object_storage_adapter.cpp:198](../Mooncake/mooncake-store/src/storage/distributed/kvclient/kvclient_object_storage_adapter.cpp#L198) / [227](../Mooncake/mooncake-store/src/storage/distributed/kvclient/kvclient_object_storage_adapter.cpp#L227)（见 §2.5、§2.6）。
+
+### 2.12.2 分配器注入
+
+[client_service.h:796-799](../Mooncake/mooncake-store/include/client_service.h#L796-L799)、[1263](../Mooncake/mooncake-store/include/client_service.h#L1263)
+
+```cpp
+void SetDfsStagingAllocator(
+    std::shared_ptr<ClientBufferAllocator> allocator) {
+    dfs_staging_allocator_ = std::move(allocator);
+}
+
+std::shared_ptr<ClientBufferAllocator> dfs_staging_allocator_;
+```
+
+[real_client.cpp:1271](../Mooncake/mooncake-store/src/real_client.cpp#L1271)（setup，TE 注册后）、[2024](../Mooncake/mooncake-store/src/real_client.cpp#L2024)（teardown，先于 `unregisterLocalMemory`）
+
+```cpp
+client_->SetDfsStagingAllocator(client_buffer_allocator_);
+client_->SetDfsStagingAllocator(nullptr);
+```
+
+### 2.12.3 arena staging 三分支
+
+[client_service.cpp:3094](../Mooncake/mooncake-store/src/client_service.cpp#L3094)
+
+```cpp
+std::vector<BufferHandle> arena_handles;
+```
+
+函数作用域，存活到 `BatchWrite` 返回。
+
+[client_service.cpp:3121-3197](../Mooncake/mooncake-store/src/client_service.cpp#L3121-L3197)
 
 ```cpp
 uint64_t total_bytes = 0;
@@ -840,22 +874,59 @@ if (arena_block) {
     results[i] = ErrorCode::NO_AVAILABLE_HANDLE;
     staging_succeeded = false;
 } else {
-    /* 原 pinned-pool 逐 slice 路径，L3168-3196 */
+    for (const auto& slice : *slice_lists[i]) {
+        device::PointerInfo info{};
+        auto* device = slice.ptr == nullptr
+                           ? nullptr
+                           : runtime_accelerator.FindDeviceForPointer(
+                                 slice.ptr, &info);
+        if (device == nullptr) {
+            key_bytes += slice.size;
+            host_slices.push_back(slice);
+            continue;
+        }
+
+        staging_performed = true;
+        device->SetContext(info.device_id);
+        auto buffer = pinned_buffer_pool_->Acquire(slice.size);
+        if (!device->Copy(buffer.data, slice.ptr, slice.size,
+                          device::CopyDirection::kDeviceToHost)) {
+            LOG(ERROR) << "DFS D2H staging failed, action=stage, key="
+                       << keys[i] << ", size=" << slice.size
+                       << ", device_id=" << info.device_id;
+            pinned_buffer_pool_->Release(std::move(buffer));
+            results[i] = ErrorCode::TRANSFER_FAIL;
+            staging_succeeded = false;
+            break;
+        }
+        key_bytes += slice.size;
+        host_slices.emplace_back(Slice{buffer.data, slice.size});
+        staging_buffers.push_back(std::move(buffer));
+    }
 }
 ```
 
-三分支：arena / 严格失败 / 原路径。无 pinned-pool 回退。`arena_handles` 在函数作用域（[L3094](../Mooncake/mooncake-store/src/client_service.cpp#L3094)），存活到 `BatchWrite` 返回；指标改上报实际码（[L3202](../Mooncake/mooncake-store/src/client_service.cpp#L3202)）：
+kvclient 设备写无 pinned-pool 回退；kvclient host-only 与非 kvclient 走第三分支。
+
+[client_service.cpp:3198-3204](../Mooncake/mooncake-store/src/client_service.cpp#L3198-L3204)
 
 ```cpp
-dfs_metric->RecordWriteErrors(toString(results[i]));
+if (!staging_succeeded) {
+    // Counted as a DFS write failure: the key was destined for DFS and
+    // never got there, even though the backend was never reached.
+    if (dfs_metric) {
+        dfs_metric->RecordWriteErrors(toString(results[i]));
+    }
+    continue;
+}
 ```
 
-[real_client.cpp:1271](../Mooncake/mooncake-store/src/real_client.cpp#L1271)、[1661-1670](../Mooncake/mooncake-store/src/real_client.cpp#L1661-L1670)、[2024](../Mooncake/mooncake-store/src/real_client.cpp#L2024)
+### 2.12.4 arena 一次性注册
+
+[real_client.cpp:1661-1670](../Mooncake/mooncake-store/src/real_client.cpp#L1661-L1670)，在 `file_storage_->Init()` 之后
 
 ```cpp
-client_->SetDfsStagingAllocator(client_buffer_allocator_);   // setup，TE 注册后
-...
-if (enable_kvclient && client_buffer_allocator_) {           // file_storage_->Init() 后
+if (enable_kvclient && client_buffer_allocator_) {
     auto dfs = client_->RegisterDfsMemory(
         client_buffer_allocator_->getBase(),
         client_buffer_allocator_->size(), true);
@@ -865,13 +936,13 @@ if (enable_kvclient && client_buffer_allocator_) {           // file_storage_->I
         return dfs;
     }
 }
-...
-client_->SetDfsStagingAllocator(nullptr);                    // teardown，先于 unregisterLocalMemory
 ```
 
-arena 注册失败即 setup 失败。
+`permanent=true`；失败即 setup 失败。
 
-[real_client.cpp:4895-4900](../Mooncake/mooncake-store/src/real_client.cpp#L4895-L4900)、[4922-4928](../Mooncake/mooncake-store/src/real_client.cpp#L4922-L4928)
+### 2.12.5 用户 buffer 顺带注册
+
+[real_client.cpp:4895-4900](../Mooncake/mooncake-store/src/real_client.cpp#L4895-L4900)，TE 注册与 `registered_buffer_sizes_` 记录之后
 
 ```cpp
 if (auto dfs = client_->RegisterDfsMemory(buffer, registration_size);
@@ -880,7 +951,16 @@ if (auto dfs = client_->RegisterDfsMemory(buffer, registration_size);
             << ", size " << registration_size << ": "
             << toString(dfs.error()) << "; writes to it will be rejected";
 }
-...
+return result;
+```
+
+用 `registration_size`（TE 实际注册区间）；best-effort，不改 `register_buffer` 结果。
+
+### 2.12.6 注销顺序
+
+[real_client.cpp:4922-4928](../Mooncake/mooncake-store/src/real_client.cpp#L4922-L4928)，先于 TE hook 与 `unregisterLocalMemory`
+
+```cpp
 if (auto dfs = client_->UnregisterDfsMemory(buffer);
     !dfs && dfs.error() != ErrorCode::NOT_SUPPORTED) {
     LOG(ERROR) << "KvClient memory unregistration failed for buffer "
@@ -888,9 +968,14 @@ if (auto dfs = client_->UnregisterDfsMemory(buffer);
                << "; do not free or remap this buffer";
     return tl::unexpected(dfs.error());
 }
+auto &hook = TeUnregisterHookForTestingSlot();
+if (hook) {
+    return hook(buffer);
+}
+return client_->unregisterLocalMemory(buffer, true);
 ```
 
-注册 best-effort（`VLOG(1)`）；注销先于 TE，非 `NOT_SUPPORTED` 失败即中止。
+`NOT_SUPPORTED`（无对象存储后端）放行；其余失败中止，调用方不得释放或重映射。
 
 ## 2.13 Master 门控
 
