@@ -1,10 +1,10 @@
 # Mooncake + KVClient L3 接入（Kvcs）— PR1 实施步骤
 
-版本：v1.1　日期：2026-11-19
+版本：v1.2　日期：2026-12-03
 
 对应设计文档：`Mooncake + KVClient L3 接入（Kvcs）- PR 实施设计.md`（PR1 章节）
 
-代码基线：`Mooncake` main `7a34af83`（设计文档基线 `46c5eca8` 已漂移 42 个提交）
+代码基线：`Mooncake` `pr2-on-feat`（PR1 控制面）
 
 ---
 
@@ -14,25 +14,22 @@
 
 PR1 只让 `fs_adapter_type=kvclient` 在运行时可达：
 
-- 环境变量能解析；
-- 工厂能创建适配器；
-- `FileStorage` / `RealClient` 能把后端注入为 DFS；
-- SDK 缺失时明确失败；
-- 适配器只落地控制面：`Init`、`waitForCompletion`、错误映射、`Delete` / `DeleteBatch`；
-- `Put` / `PutV` / `PutBatch` / `Get` / `GetBatch` / `Exists` / `ListKeys` 返回 `NOT_SUPPORTED`，PR2 替换。
+- 解析 `MOONCAKE_KVCLIENT_CONFIG`；
+- 工厂创建适配器，`FileStorage` / `RealClient` 注入为 DFS；
+- 适配器只实现控制面：`Init`、`waitForCompletion`、错误映射、`Delete` / `DeleteBatch`；
+- 其余数据入口返回 `NOT_SUPPORTED`。
 
-PR1 不做：Master 门控与描述符铸造（PR2）、Client value-first 删除与 miss 自愈（PR3）、SDK 相关单元测试（PR3）。
+PR1 不做：Master 门控与描述符铸造（PR2）、`Put` / `Get` / `Exists` 数据路径（PR2）、Client 删除路径接入（PR2/PR3）、内存注册（PR2）、SDK 相关单元测试（PR3）。
 
-### 0.2 实现前必须固定的决策
+### 0.2 固定决策
 
-| 项 | 默认值 | 说明 |
-| --- | --- | --- |
-| SDK API 版本 | `tmp_pr1641/ucm-pr` 变体 | 需要 `BinaryKey`、`CacheKey::FromBytes`、`keyResolution`、`IoOptions`；本机 `DramPool/unified-cache-management` 是旧 API，不能作为目标 |
-| `hash == 0` 替代值 | `5381` | 与 v3 和 SDK `key_resolver` 的 seed 一致；不要用 `1` |
-| key 字节序 | 显式小端 | 与 SDK `key_resolver.cc:51-55` 一致；不要用主机字节序 `memcpy` |
-| `Delete` 归属 | PR1 实现 | `Delete` = `DeleteBatch` 单条包装；不是 `NOT_SUPPORTED` |
-| 配置层测试 | 随 PR1 | 不依赖 SDK；SDK 相关测试留 PR3 |
-| 超时 | 由 SDK 负责 | 适配器不设 `WAIT_TIMEOUT_MS`；`Wait(task_id, 0)` 使用 SDK 的 `defaultWaitTimeoutMs`，超时由 SDK 返回 |
+| 项 | 决策 |
+| --- | --- |
+| SDK 配置 | 必须 `keyResolution.engine == GENERIC` 且 `useBatchIoForSingleKey`，否则 `Init` 返回 `INVALID_PARAMS` |
+| key | 交给 SDK `kv::CacheKey::FromString`，适配器不自算 hash |
+| `Delete` | PR1 实现；`Delete` = `DeleteBatch` 单条包装 |
+| 超时 | `Wait(task_id, 0)` 使用 SDK `defaultWaitTimeoutMs`；适配器不设超时 |
+| 配置层测试 | 随 PR1；不依赖 SDK |
 
 ### 0.3 分支
 
@@ -43,28 +40,25 @@ git switch -c feat/kvclient-pr1
 
 ---
 
-## 1. 实施顺序总览
+## 1. 实施顺序
 
-| 步骤 | 内容 | 主要文件 | 验证点 |
-| --- | --- | --- | --- |
-| 1 | 环境变量声明 | `mooncake-common/include/environment_variables.h` | 头文件可编译 |
-| 2 | 配置单元 | `include/storage/distributed/kvclient/kvclient_config.h` | `Validate()` 行为 |
-| 3 | key 编码 | 并入步骤 5 的 `MakeCacheKey` | 编码结果稳定 |
-| 4 | 适配器头 | 同目录 `kvclient_object_storage_adapter.h` | 类可实例化 |
-| 5 | 适配器实现 | `src/storage/distributed/kvclient/kvclient_object_storage_adapter.cpp` | Init/Delete 行为 |
-| 6 | 配置、工厂、注入 | 7 个既有文件 | 配置可达、后端注入 |
-| 7 | CMake | `src/CMakeLists.txt` | SDK 检测 + 缺失构建 |
-| 8 | 测试 | 配置层单测 | 无 SDK 可跑 |
-| 9 | 构建验证 | `cmake` | 全量回归 |
-| 10 | PR 提交 | PR 描述 | 边界写清 |
+| # | 内容 | 主要文件 |
+| --- | --- | --- |
+| 1 | 环境变量 | `mooncake-common/include/environment_variables.h` |
+| 2 | 配置单元 | `mooncake-store/include/storage/distributed/kvclient/kvclient_config.h` |
+| 3 | 适配器头 + SDK-free 工厂头 | 同目录 `kvclient_object_storage_adapter.h`、`kvclient_adapter_factory.h` |
+| 4 | 适配器实现 | `mooncake-store/src/storage/distributed/kvclient/kvclient_object_storage_adapter.cpp` |
+| 5 | 配置、工厂、注入 | 7 个既有文件 |
+| 6 | CMake | `mooncake-store/src/CMakeLists.txt` |
+| 7 | 测试 | 配置层单测 |
+| 8 | 构建验证 | `cmake` |
+| 9 | PR 提交 | PR 描述 |
 
 ---
 
-## 2. 步骤 1：环境变量声明
+## 2. 步骤 1：环境变量
 
 文件：`mooncake-common/include/environment_variables.h`
-
-在 `KvcsEnvironmentVariables` 旁新增：
 
 ```cpp
 struct KvClientEnvironmentVariables {
@@ -72,25 +66,14 @@ struct KvClientEnvironmentVariables {
 };
 ```
 
-约束：
-
-- 必须插在文件末尾 `#undef MC_DEFINE_ENV_VAR` 之前，否则宏已失效、编译失败。
-- 变量名沿用 `MOONCAKE_KVCS_*` / `MOONCAKE_DFS_*` 的命名风格。
-- 不要把这些变量注册到 `default_config.h`；该文件是 YAML/JSON 配置读取器，与 env 无关。
+- 必须位于文件末尾 `#undef MC_DEFINE_ENV_VAR` 之前。
+- 只新增这一个变量；不注册到 `default_config.h`。
 
 ---
 
 ## 3. 步骤 2：配置单元
 
-新增：`mooncake-store/include/storage/distributed/kvclient/kvclient_config.h`
-
-要求：
-
-- header-only，不包含任何 SDK 头。
-- `KvClientAdapterConfig` 只保留 `std::string config_path`。
-- `FromEnvironment()`：`config_path` 用 `Environ::ReadOr`，空值由 `Validate()` 拒绝。
-- `Validate()`：只检查 `config_path` 非空。
-- **不校验对象大小与 512B 对齐**；由 KvClient SDK 判定是否成功并返回错误。
+新增 `mooncake-store/include/storage/distributed/kvclient/kvclient_config.h`：header-only，不含任何 SDK 头。
 
 ```cpp
 struct KvClientAdapterConfig {
@@ -110,45 +93,15 @@ struct KvClientAdapterConfig {
 };
 ```
 
-依赖：`<ylt/util/tl/expected.hpp>`、`environ.h`、`glog/logging.h`。`environ.h` 是 mooncake-common 的内部头，仅限 in-tree 使用。
+`Validate()` 只检查 `config_path` 非空；对象大小与 512B 对齐由 SDK 判定。
 
 ---
 
-## 4. 步骤 3：key 编码（并入步骤 5）
+## 4. 步骤 3：适配器头与工厂头
 
-不新增头文件；编码逻辑直接放在 `KvClientObjectStorageAdapter::MakeCacheKey`（步骤 5 的 `.cpp`）中。
+### 4.1 适配器头
 
-```cpp
-// kvclient_object_storage_adapter.cpp（匿名命名空间）
-inline constexpr uint64_t kKvClientHashSeed = 5381;   // 与 SDK key_resolver 一致
-
-kv::BinaryKey KvClientObjectStorageAdapter::MakeCacheKey(
-    std::string_view logical_key) const {
-    uint64_t hash =
-        XXH64(logical_key.data(), logical_key.size(), kKvClientHashSeed);
-    if (hash == 0) hash = kKvClientHashSeed;
-    kv::BinaryKey key{};
-    for (size_t i = 0; i < sizeof(hash); ++i)
-        key[i] = static_cast<std::byte>(hash >> (8 * i));
-    return key;
-}
-```
-
-约束：
-
-- 三个 wire 值必须同时固定：seed `5381`、零值替代 `5381`、小端字节序。
-- 不要用 `std::memcpy`，否则大小端客户端会得到不同的 `CacheKey`。
-- `MakeCacheKey` 是唯一编码实现；PR3 测试通过注入 fake client 截获 `DeleteAsync` 的 `CacheKey` 来断言。
-- `xxhash` 已由 `Mooncake::xxhash` 提供；`mooncake_store_client_objects` 已链接。
-- 编码依赖 `kv_types.h` 与 `<xxhash.h>`，因此只在 SDK 存在时编译的适配器 TU 中使用。
-
----
-
-## 5. 步骤 4：适配器头
-
-新增：`mooncake-store/include/storage/distributed/kvclient/kvclient_object_storage_adapter.h`
-
-必须声明：
+新增 `mooncake-store/include/storage/distributed/kvclient/kvclient_object_storage_adapter.h`。该头包含 SDK，只允许 SDK 开启的 TU 包含。
 
 ```cpp
 inline constexpr char kKvClientAdapterName[] = "kvclient";
@@ -160,81 +113,82 @@ class KvClientObjectStorageAdapter final : public ObjectStorageAdapter {
                                  std::unique_ptr<kv::KvClient> client);
     ~KvClientObjectStorageAdapter() override;
 
-    // 全部纯虚函数 override
-    tl::expected<void, ErrorCode> Put(...) override;
-    tl::expected<void, ErrorCode> PutV(...) override;
-    tl::expected<size_t, ErrorCode> Get(...) override;
-    tl::expected<bool, ErrorCode> Exists(...) override;
-    tl::expected<void, ErrorCode> Delete(...) override;
-    tl::expected<std::vector<KeyInfo>, ErrorCode> ListKeys() override;
+    // 全部纯虚函数 override：Put / PutV / PutBatch / Get / GetBatch /
+    // Exists / Delete / DeleteBatch / ListKeys（签名见 object_storage_adapter.h）
     tl::expected<void, ErrorCode> Init() override;
     const char* GetName() const override { return kKvClientAdapterName; }
 
-    std::vector<tl::expected<void, ErrorCode>> PutBatch(...) override;
-    std::vector<tl::expected<size_t, ErrorCode>> GetBatch(...) override;
-    ObjectStorageIoResults DeleteBatch(...) override;
-
    private:
     struct Completion {
-        bool terminal = false;
         std::vector<kv::Status> entryStatus;
     };
-    // MakeCacheKey / waitForCompletion / ToErrorCode /
-    // config_ / kv_client_ / initialized_
+    Completion waitForCompletion(kv::TaskId task_id, size_t entry_count);
+    static ErrorCode ToErrorCode(const kv::Status& status);
+
+    KvClientAdapterConfig config_;
+    std::unique_ptr<kv::KvClient> kv_client_;
+    bool initialized_ = false;
 };
 ```
 
-约束：
+- `GetName` 必须是 `const char* GetName() const override`。
+- 必须 override 全部纯虚函数，否则类保持抽象。
+- 注入构造是 PR3 fake SDK 测试的接缝，PR1 即声明。
+- PR2 追加：`RegisterMemory` / `UnregisterMemory`、`struct Region`、`FindHandle`、`regions_mutex_`、`regions_`。PR1 不含。
 
-- `GetName` 的真实签名是 `const char* GetName() const override`，不是 `char*`；否则类保持抽象。
-- 必须 override `object_storage_adapter.h` 的全部纯虚函数，否则 `make_unique` 无法编译。
-- 注入构造是 PR3 fake SDK 测试的接缝，PR1 就要声明。
-- PR1 不引入 `BufferPlan`、`RegisterBuffers`、`ReleaseBuffers`、`RetainOrphans`、`orphans_`；这些属于 PR2。
+### 4.2 工厂头
+
+新增 `mooncake-store/include/storage/distributed/kvclient/kvclient_adapter_factory.h`：SDK-free，是 `storage_backend.cpp` 唯一可包含的 kvclient 头。
+
+```cpp
+tl::expected<std::unique_ptr<ObjectStorageAdapter>, ErrorCode>
+CreateKvClientObjectStorageAdapter();
+```
 
 ---
 
-## 6. 步骤 5：适配器实现
+## 5. 步骤 4：适配器实现
 
-新增：`mooncake-store/src/storage/distributed/kvclient/kvclient_object_storage_adapter.cpp`
+新增 `mooncake-store/src/storage/distributed/kvclient/kvclient_object_storage_adapter.cpp`。
 
-### 6.1 Init 顺序
+### 5.1 Init
 
 ```cpp
 tl::expected<void, ErrorCode> KvClientObjectStorageAdapter::Init() {
     if (initialized_) return {};
-    if (!config_.Validate()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    if (!config_.Validate())
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 
-    // 注入 client：测试缝，只校验适配器配置
+    // 注入 client（测试缝）：只校验适配器配置
     if (kv_client_) {
         initialized_ = true;
         return {};
     }
 
-    auto client = kv::CreateKvClient();      // 局部变量，成功后才赋值
+    auto client = kv::CreateKvClient();
     if (!client) return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
 
     kv::KvClientConfig cfg;
-    if (!kv::KvClientConfig::LoadFromFile(config_.config_path, cfg).ok())
+    if (!kv::KvClientConfig::LoadFromFile(config_.config_path, cfg).ok() ||
+        cfg.keyResolution.engine != kv::InferenceEngine::GENERIC ||
+        !cfg.useBatchIoForSingleKey) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    cfg.keyResolution = {};                  // 强制 GENERIC
+    }
+
+    // Init 非幂等；成功后才提交到成员，重试从新 client 开始
     if (!client->Init(cfg).ok())
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
 
     kv_client_ = std::move(client);
     initialized_ = true;
-    LOG(INFO) << "KVClient adapter initialized";
     return {};
 }
 ```
 
-关键点：
+- 不覆盖 SDK 配置；GENERIC resolver 与 batch 协议是硬性前提。
+- 失败路径不留下“非空但未初始化”的 `kv_client_`。
 
-- SDK `Init` 非幂等（第二次返回 `RESOURCE_BUSY`），所以 client 必须创建到局部变量，成功后才能写入成员。
-- 每次重试都重新执行 `LoadFromFile`、`keyResolution` 复位、SDK `Init`。
-- 失败路径不要留下"非空但未初始化"的 `kv_client_`。
-- 适配器不设独立超时；`Wait` 由 SDK 的 `defaultWaitTimeoutMs` / `timeoutMs` 控制。
-
-### 6.2 析构
+### 5.2 析构
 
 ```cpp
 KvClientObjectStorageAdapter::~KvClientObjectStorageAdapter() {
@@ -242,96 +196,77 @@ KvClientObjectStorageAdapter::~KvClientObjectStorageAdapter() {
 }
 ```
 
-### 6.3 错误映射
+PR2 在 `Shutdown` 前追加 region 反注册。
+
+### 5.3 错误映射
+
+`static ErrorCode ToErrorCode(const kv::Status&)`：
 
 | SDK `StatusCode` | `ErrorCode` |
 | --- | --- |
-| `OK` | `OK` |
 | `TIMEOUT`、`CQE_IO_TIMEOUT` | `RPC_TIMEOUT` |
-| `IN_PROGRESS`、`CANCELED` | `INTERNAL_ERROR` |
-| `CQE_KEY_NOT_EXIST`、`ENTRY_KEY_NOT_FOUND`、`ENTRY_KEY_NOT_EXIST` | `OBJECT_NOT_FOUND` |
-| `NOT_FOUND`（路由/配置/视图错误） | `DFS_SERVICE_UNAVAILABLE` |
-| `NOT_INITIALIZED`、`CONNECTION_ERROR`、`IO_ERROR`、`UNSUPPORTED`、`ENTRY_DELETE_FAILED` | `DFS_SERVICE_UNAVAILABLE` |
-| `INVALID_ARGUMENT`、`BUFFER_NOT_REGISTERED`、`BUFFER_NOT_SUPPORTED` | `INVALID_PARAMS` |
-| `CQE_OUT_OF_CREATE_SIZE`、`RESOURCE_BUSY`、`CQE_RESOURCE_BUSY` | `NO_AVAILABLE_HANDLE` |
-| 其他 | `INTERNAL_ERROR` |
+| `NOT_FOUND`、`NOT_INITIALIZED`、`CONNECTION_ERROR`、`BUFFER_NOT_REGISTERED`、`RESOURCE_BUSY`、`CQE_RESOURCE_BUSY`、`CQE_WRITE_FAULT` | `DFS_SERVICE_UNAVAILABLE` |
+| `ENTRY_DELETE_FAILED`、`ENTRY_RETRY_ADVISED` | `DFS_SERVICE_UNAVAILABLE` |
+| `CQE_OUT_OF_CREATE_SIZE` | `NO_AVAILABLE_HANDLE` |
+| `CQE_UNRECOVERED_READ_ERROR` | `FILE_READ_FAIL` |
+| `ENTRY_KEY_NOT_FOUND`、`ENTRY_DATA_NOT_EXIST`、`CQE_KEY_NOT_EXIST` | `OBJECT_NOT_FOUND` |
+| `INVALID_ARGUMENT` | `INVALID_PARAMS` |
+| `ENTRY_NO_RETRY_ADVISED`、`IO_ERROR`、`INTERNAL_ERROR`、`UNSUPPORTED`、`BUFFER_NOT_SUPPORTED`、`CQE_INTERNAL_ERROR`、`CQE_INVALID_COMMAND_OPCODE`、`CQE_INVALID_FIELD_IN_COMMAND`、`CQE_CHECK_RESULT_BUFFER`、`CQE_KEY_ALREADY_EXISTED`、其他 | `INTERNAL_ERROR` |
 
-注意：
+- `NOT_FOUND` 是路由/视图错误，不是对象 miss；不得映射为 `OBJECT_NOT_FOUND`。
+- 写方向的 store 专用码由 `PutBatch` 内的局部 lambda `to_error` 覆盖，不进入本函数。
 
-- `NOT_FOUND` 不是对象 miss；不能映射为 `OBJECT_NOT_FOUND`，否则 PR3 会把删除失败当幂等成功，PR2 会把读路由失败当对象缺失。
-- `ENTRY_KEY_NOT_EXIST` 是 QUERY 专用；DELETE 的逐项失败码是 `ENTRY_DELETE_FAILED` / `IO_ERROR`。
-
-### 6.4 waitForCompletion
+### 5.4 waitForCompletion
 
 ```cpp
-// 0 表示使用 SDK 的 defaultWaitTimeoutMs；适配器不设第二套超时。
+kv::TaskResult result;
 const auto wait_status = kv_client_->Wait(task_id, 0, result);
 const auto code = wait_status.ok() ? result.status.code : wait_status.code;
 const kv::Status& task_status = wait_status.ok() ? result.status : wait_status;
 
-Completion c;
-switch (code) {
-    case kv::StatusCode::OK:
-    case kv::StatusCode::PARTIAL_FAILED:
-        // 只有这两个整体状态携带可信的逐项结果
-        c.terminal = true;
-        break;
-    case kv::StatusCode::TASK_NOT_FOUND:
-        // Wait 超时后也会移除 task；未知 task 不能证明 I/O 结束
-        c.terminal = false;
-        c.entryStatus.assign(entry_count, kv::Status::Error(
-            kv::StatusCode::INTERNAL_ERROR, "task not found"));
-        return c;
-    case kv::StatusCode::TIMEOUT:
-    case kv::StatusCode::IN_PROGRESS:
-    case kv::StatusCode::CANCELED:
-        // SDK 可能已填充 entryStatus，但 task 未终态；逐项结果不可信
-        c.terminal = false;
-        c.entryStatus.assign(entry_count, task_status);
-        return c;
-    default:
-        // task 级最终错误：entryStatus 可能仍是提交时的 OK，不读取；
-        // 把整体错误传播到每个已提交条目
-        c.terminal = true;
-        c.entryStatus.assign(entry_count, task_status);
-        return c;
+Completion completion;
+if (code == kv::StatusCode::OK || code == kv::StatusCode::PARTIAL_FAILED) {
+    if (result.entryStatus.size() != entry_count) {
+        completion.entryStatus.assign(entry_count,
+            kv::Status::Error(kv::StatusCode::INTERNAL_ERROR,
+                              "entry count mismatch"));
+        return completion;
+    }
+    completion.entryStatus = std::move(result.entryStatus);
+    return completion;
 }
-// 仅 OK/PARTIAL_FAILED 走到这里：entry 数不匹配 -> 逐项 INTERNAL_ERROR；
-// 否则搬运 result.entryStatus
+// Wait 在任何结果下都消费 task；非 OK 的 task 级错误逐项填充
+completion.entryStatus.assign(entry_count, task_status);
+return completion;
 ```
 
-### 6.5 删除
+- 只有 `OK` / `PARTIAL_FAILED` 读取 `result.entryStatus`；其余 task 级错误逐项传播。
+
+### 5.5 删除
 
 `DeleteBatch`：
 
-1. 入口检查 `!initialized_ || !kv_client_`，逐项返回 `DFS_SERVICE_UNAVAILABLE`；
-2. 空 key 单项 `INVALID_PARAMS`；
-3. `MakeCacheKey` → `CacheKey::FromBytes`；
-4. `DeleteAsync` → `waitForCompletion`；
-5. 按下标回填逐项结果。
+1. `!initialized_ || !kv_client_` → 全批 `DFS_SERVICE_UNAVAILABLE`；
+2. 空输入 → 空结果；
+3. 任一 key 为空 → 全批 `INVALID_PARAMS`；
+4. `kv::CacheKey::FromString(key)`；
+5. `DeleteAsync` 提交失败 → 全批 `ToErrorCode(submit)`；
+6. `waitForCompletion` 后逐项回填；`OK` 或 `CQE_KEY_NOT_EXIST` 视为成功。
 
 `Delete`：
 
 ```cpp
 std::array<std::string, 1> keys{key};
 auto results = DeleteBatch(keys);
-return results.empty()
-           ? tl::make_unexpected(ErrorCode::INVALID_PARAMS)
-           : std::move(results.front());
+return results.empty() ? tl::make_unexpected(ErrorCode::INVALID_PARAMS)
+                       : std::move(results.front());
 ```
 
-### 6.6 占位方法
+### 5.6 占位方法
 
-`Put`、`PutV`、`PutBatch`、`Get`、`GetBatch`、`Exists`、`ListKeys` 返回按请求数填充的 `NOT_SUPPORTED`。
+`Put`、`PutV`、`PutBatch`、`Get`、`GetBatch`、`Exists`、`ListKeys` 返回按请求数填充的 `NOT_SUPPORTED`；PR2 替换数据路径。
 
-不要照抄 PR2 的四字段构造：
-
-```cpp
-// PR1 的 ObjectPutRequest 只有三个字段；capacity 是 PR2 才加
-ObjectPutRequest{key, &iov, 1, 0}   // 错误：PR1 不编译
-```
-
-### 6.7 工厂
+### 5.7 工厂
 
 ```cpp
 tl::expected<std::unique_ptr<ObjectStorageAdapter>, ErrorCode>
@@ -342,15 +277,13 @@ CreateKvClientObjectStorageAdapter() {
 }
 ```
 
-工厂返回 `unique_ptr<ObjectStorageAdapter>`，调用方必须包装进 `DistributedStorageBackend`，不能直接作为 `CreateStorageBackend` 的返回值。
+工厂返回 `unique_ptr<ObjectStorageAdapter>`；调用方必须包装进 `DistributedStorageBackend`。
 
 ---
 
-## 7. 步骤 6：配置、工厂与注入
+## 6. 步骤 5：配置、工厂与注入
 
-按依赖顺序修改：
-
-### 7.1 `mooncake-store/include/config/distributed_storage_config.h`
+### 6.1 `mooncake-store/include/config/distributed_storage_config.h`
 
 ```cpp
 bool UsesObjectStorage() const {
@@ -362,17 +295,14 @@ bool UsesKvcs() const { return fs_adapter_type == "kvcs-lowlevel"; }
 bool UsesKvClient() const { return fs_adapter_type == "kvclient"; }
 ```
 
-### 7.2 `mooncake-store/src/config/distributed_storage_config.cpp`
+### 6.2 `mooncake-store/src/config/distributed_storage_config.cpp`
 
 在 KVCS 分支旁新增，放在 `fsdir` 检查之前：
 
 ```cpp
 if (UsesKvClient()) {
     if (!single_tenant) {
-        // Client::Put/BatchPut -> WriteDfsReplicas -> DfsWriteRequest ->
-        // ObjectPutRequest 传的是 raw user key；只有 offload/read RPC 路径
-        // 用 TenantId::MakeScopedKey。SDK 的 IoOptions.kvns 当前未被消费，
-        // 多租户会出现跨租户 key 碰撞。
+        // 原始 user key 不经 TenantId 作用域化；多租户会跨租户碰撞
         LOG(ERROR) << "DistributedStorageConfig: KVClient requires "
                       "single_tenant=true";
         return false;
@@ -382,9 +312,9 @@ if (UsesKvClient()) {
 }
 ```
 
-### 7.3 `mooncake-store/src/config/file_storage_config.cpp`
+### 6.3 `mooncake-store/src/config/file_storage_config.cpp`
 
-原谓词只判断 KVCS；现在先解析一次分布式配置，再判断两种远程对象后端：
+只对 KVCS / KVClient 跳过本地目录校验；不要放宽到 `UsesObjectStorage()`，否则会改变 oss/s3 行为。
 
 ```cpp
 bool uses_remote_object_storage = false;
@@ -397,9 +327,7 @@ if (storage_backend_type == StorageBackendType::kDistributed) {
 if (!uses_remote_object_storage) {
 ```
 
-不要放宽到 `UsesObjectStorage()`，否则会改变 oss/s3 的本地目录校验行为。
-
-### 7.4 `mooncake-store/include/storage/distributed/distributed_storage_backend.h`
+### 6.4 `mooncake-store/include/storage/distributed/distributed_storage_backend.h`
 
 ```cpp
 bool UsesKvClient() const {
@@ -407,10 +335,10 @@ bool UsesKvClient() const {
 }
 ```
 
-### 7.5 `mooncake-store/src/storage_backend.cpp`
+### 6.5 `mooncake-store/src/storage_backend.cpp`
 
-- 只在 `MOONCAKE_HAVE_KVCLIENT_SDK` 内包含厂商无关的 `kvclient_adapter_factory.h`；
-- 不要包含 `kvclient_object_storage_adapter.h`；
+- 只在 `#ifdef MOONCAKE_HAVE_KVCLIENT_SDK` 内包含 `kvclient_adapter_factory.h`；
+- 不包含 `kvclient_object_storage_adapter.h`；
 - 在 `UsesKvcs()` 分支后新增：
 
 ```cpp
@@ -426,15 +354,7 @@ bool UsesKvClient() const {
 }
 ```
 
-- 与既有分支共用收尾：
-
-```cpp
-return std::make_shared<DistributedStorageBackend>(
-    config, distributed_config, std::move(fs_adapter),
-    std::move(object_storage_adapter));
-```
-
-### 7.6 `mooncake-store/src/file_storage.cpp`
+### 6.6 `mooncake-store/src/file_storage.cpp`
 
 ```cpp
 config_.enable_dfs = !distributed_backend->UsesObjectStorage() ||
@@ -442,7 +362,7 @@ config_.enable_dfs = !distributed_backend->UsesObjectStorage() ||
                      distributed_backend->UsesKvClient();
 ```
 
-### 7.7 `mooncake-store/src/real_client.cpp`
+### 6.7 `mooncake-store/src/real_client.cpp`
 
 ```cpp
 const bool enable_kvcs = distributed_config.UsesKvcs();
@@ -457,99 +377,30 @@ if (enable_ssd_offload || enable_kvcs || enable_kvclient) {
 }
 ```
 
-注意：只改 `if (enable_ssd_offload || enable_kvcs)` 而漏掉 `if (enable_kvcs)` 的强制 `kDistributed`，会静默掉回 bucket 后端。
+两个 `if` 必须同时覆盖 `enable_kvclient`；漏掉强制 `kDistributed` 会静默回落到 bucket 后端。
 
 ---
 
-## 8. 步骤 7：CMake
+## 7. 步骤 6：CMake
 
 文件：`mooncake-store/src/CMakeLists.txt`
 
-### 8.1 检测块（pkg-config 或 find_path/find_library）
+### 7.1 检测
 
-```cmake
-set(MOONCAKE_KVCLIENT_SDK_FOUND OFF)
-set(MOONCAKE_KVCLIENT_SDK_ROOT "" CACHE PATH
-    "KVClient SDK source tree or install prefix")
-option(MOONCAKE_KVCLIENT_REQUIRED
-       "Fail configuration when the KVClient SDK is not found" OFF)
+| 变量 / 目标 | 作用 |
+| --- | --- |
+| `MOONCAKE_KVCLIENT_SDK_FOUND` | 结果；`PARENT_SCOPE` 传出 |
+| `MOONCAKE_KVCLIENT_SDK_ROOT` | 源码树或安装前缀；同时读取同名环境变量 |
+| `MOONCAKE_KVCLIENT_REQUIRED` | `ON` 时缺失即 `FATAL_ERROR` |
+| `MOONCAKE_KVCLIENT_INCLUDE_DIR` / `_LIBRARY` / `_TRANSPORT_LIBRARY` | 显式覆盖 |
+| `Mooncake::kvclient` | 导入目标（pkg-config `kvclient` 或 `UNKNOWN IMPORTED`） |
 
-find_package(PkgConfig QUIET)
-if(PkgConfig_FOUND)
-  pkg_check_modules(KVCLIENT QUIET IMPORTED_TARGET GLOBAL "kvclient")
-endif()
+检测顺序：pkg-config → `find_path(kv_client.h)` + `find_library(kv_client[, kv_transport])`。
 
-if(TARGET PkgConfig::KVCLIENT)
-  add_library(Mooncake::kvclient INTERFACE IMPORTED GLOBAL)
-  set_target_properties(Mooncake::kvclient PROPERTIES
-                        INTERFACE_LINK_LIBRARIES PkgConfig::KVCLIENT)
-  set(MOONCAKE_KVCLIENT_SDK_FOUND ON)
-  message(STATUS "KVClient SDK found via pkg-config: kvclient backend enabled")
-else()
-  set(_kvclient_hints)
-  if(MOONCAKE_KVCLIENT_SDK_ROOT)
-    list(APPEND _kvclient_hints "${MOONCAKE_KVCLIENT_SDK_ROOT}")
-  endif()
-  if(DEFINED ENV{MOONCAKE_KVCLIENT_SDK_ROOT})
-    list(APPEND _kvclient_hints "$ENV{MOONCAKE_KVCLIENT_SDK_ROOT}")
-  endif()
-  find_path(MOONCAKE_KVCLIENT_INCLUDE_DIR
-            NAMES kv_client.h
-            HINTS ${_kvclient_hints}
-            PATH_SUFFIXES include kv_semantics/include include/kv_semantics)
-  find_library(MOONCAKE_KVCLIENT_LIBRARY
-               NAMES kv_client
-               HINTS ${_kvclient_hints}
-               PATH_SUFFIXES lib lib64 kv_semantics/src ucm/store/asu src
-                             build/src build)
-  find_library(MOONCAKE_KVCLIENT_TRANSPORT_LIBRARY
-               NAMES kv_transport
-               HINTS ${_kvclient_hints}
-               PATH_SUFFIXES lib lib64 kv_semantics/src ucm/store/asu src
-                             build/src build)
-  if(MOONCAKE_KVCLIENT_INCLUDE_DIR AND MOONCAKE_KVCLIENT_LIBRARY)
-    add_library(Mooncake::kvclient UNKNOWN IMPORTED GLOBAL)
-    set(_kvclient_link_libraries "${MOONCAKE_KVCLIENT_LIBRARY}")
-    if(MOONCAKE_KVCLIENT_TRANSPORT_LIBRARY)
-      list(APPEND _kvclient_link_libraries
-           "${MOONCAKE_KVCLIENT_TRANSPORT_LIBRARY}")
-    endif()
-    set_target_properties(
-      Mooncake::kvclient
-      PROPERTIES IMPORTED_LOCATION "${MOONCAKE_KVCLIENT_LIBRARY}"
-                 INTERFACE_INCLUDE_DIRECTORIES
-                 "${MOONCAKE_KVCLIENT_INCLUDE_DIR}"
-                 INTERFACE_LINK_LIBRARIES "${_kvclient_link_libraries}")
-    set(MOONCAKE_KVCLIENT_SDK_FOUND ON)
-    message(STATUS "KVClient SDK found: include=${MOONCAKE_KVCLIENT_INCLUDE_DIR}"
-                   ", library=${MOONCAKE_KVCLIENT_LIBRARY}")
-  endif()
-endif()
+- SDK 不生成 `kvclient.pc`；主路径是 `MOONCAKE_KVCLIENT_SDK_ROOT`（`kv_semantics/include`、`build/src`）。
+- `REQUIRED=ON` 或显式设置 `SDK_ROOT` 时缺失 → configure 失败；否则只禁用适配器并打印提示。
 
-if(NOT MOONCAKE_KVCLIENT_SDK_FOUND)
-  if(MOONCAKE_KVCLIENT_REQUIRED OR MOONCAKE_KVCLIENT_SDK_ROOT)
-    message(
-      FATAL_ERROR
-        "KVClient SDK not found (MOONCAKE_KVCLIENT_REQUIRED=ON or "
-        "MOONCAKE_KVCLIENT_SDK_ROOT was set). Set MOONCAKE_KVCLIENT_SDK_ROOT "
-        "to a source tree or install prefix that contains kv_client.h and "
-        "libkv_client, or set MOONCAKE_KVCLIENT_INCLUDE_DIR and "
-        "MOONCAKE_KVCLIENT_LIBRARY.")
-  endif()
-  message(
-    STATUS
-      "KVClient SDK not found: adapter disabled. Set "
-      "MOONCAKE_KVCLIENT_SDK_ROOT or pass -DMOONCAKE_KVCLIENT_REQUIRED=ON "
-      "to make this fatal.")
-endif()
-set(MOONCAKE_KVCLIENT_SDK_FOUND
-    ${MOONCAKE_KVCLIENT_SDK_FOUND}
-    PARENT_SCOPE)
-```
-
-说明：SDK 不生成 `kvclient.pc`，pkg-config 仅作未来兼容；主路径是 `MOONCAKE_KVCLIENT_SDK_ROOT`（源码树或安装前缀）或显式 `MOONCAKE_KVCLIENT_INCLUDE_DIR` / `MOONCAKE_KVCLIENT_LIBRARY`。SDK 源码树可作为 root：头文件在 `kv_semantics/include`，库在 `build/src` 或安装目录 `kv_semantics/src`。`MOONCAKE_KVCLIENT_REQUIRED=ON` 或显式设置 `MOONCAKE_KVCLIENT_SDK_ROOT` 时未找到 SDK 会让 configure 直接失败。
-
-### 8.2 条件源（必须在 `add_library(mooncake_store_client_objects ...)` 之前）
+### 7.2 条件源（必须在 `add_library(mooncake_store_client_objects ...)` 之前）
 
 ```cmake
 if(MOONCAKE_KVCLIENT_SDK_FOUND)
@@ -558,64 +409,50 @@ if(MOONCAKE_KVCLIENT_SDK_FOUND)
 endif()
 ```
 
-### 8.3 define/link（挂 client objects，不是 shared objects）
+### 7.3 define / link
 
 ```cmake
 if(MOONCAKE_KVCLIENT_SDK_FOUND)
-  # storage_backend.cpp and the adapter TU are both compiled into this object
-  # library, so the define must live here rather than on shared objects.
   target_compile_definitions(mooncake_store_client_objects
                              PRIVATE MOONCAKE_HAVE_KVCLIENT_SDK=1)
   target_link_libraries(mooncake_store_client_objects
                         PRIVATE Mooncake::kvclient)
-endif()
-```
-
-### 8.4 最终库再链一次
-
-```cmake
-if(MOONCAKE_KVCLIENT_SDK_FOUND)
   # OBJECT-library PRIVATE links do not propagate to the final link.
   target_link_libraries(mooncake_store PRIVATE Mooncake::kvclient)
 endif()
 ```
 
-约束：
-
 - `mooncake_store_master` 不链接 KVClient SDK。
-- 适配器源不得放入 `MOONCAKE_STORE_SHARED_SOURCES`（该对象库会进入 master）。
-- SDK 缺失时适配器 TU 不参与编译，工厂 `#else` 分支返回 `NOT_SUPPORTED`，不引用任何 SDK 符号。
-- SDK 存在但检测不到时，`MOONCAKE_KVCLIENT_REQUIRED=ON` 或显式 `MOONCAKE_KVCLIENT_SDK_ROOT` 会让 configure 直接失败，不会静默跳过适配器。
-- SDK 不生成 `kvclient.pc`：用 `MOONCAKE_KVCLIENT_SDK_ROOT` 指向源码树/安装前缀，或直接设置 `MOONCAKE_KVCLIENT_INCLUDE_DIR` + `MOONCAKE_KVCLIENT_LIBRARY`。
+- 适配器源不得放入 `MOONCAKE_STORE_SHARED_SOURCES`（该对象库进入 master）。
+- SDK 缺失时适配器 TU 不编译，工厂 `#else` 分支不引用任何 SDK 符号。
 
 ---
 
-## 9. 步骤 8：测试
+## 8. 步骤 7：测试
 
-### 9.1 PR1 必带（不依赖 SDK）
+### 8.1 PR1 必带（不依赖 SDK）
 
-在 `mooncake-store/tests/distributed_storage_config_test.cpp` 增加：
+`mooncake-store/tests/distributed_storage_config_test.cpp`：
 
 | 用例 | 预期 |
 | --- | --- |
 | `fs_adapter_type = "kvclient"` | `Validate()` 通过；`UsesObjectStorage()` 与 `UsesKvClient()` 为真 |
 | `kvclient` + `single_tenant=false` | `Validate()` 失败 |
-| `kvclient` + 空/相对 `fsdir` | 不被拒绝（走 kvclient 提前返回分支） |
-| `kvclient` + `ValidateForAllocator()` | 返回 false（kvclient 是对象存储，不是文件系统 allocator 后端） |
+| `kvclient` + 空/相对 `fsdir` | 不被拒绝 |
+| `kvclient` + `ValidateForAllocator()` | 返回 false |
 | 默认配置 | `UsesKvClient()` 为假，既有断言不变 |
 
-工厂行为测试只在 SDK 缺失构建中编译：`tests/CMakeLists.txt` 在 `NOT MOONCAKE_KVCLIENT_SDK_FOUND` 时给 `distributed_storage_config_test` 定义 `MOONCAKE_KVCLIENT_TEST_NO_SDK=1`；该用例设置 `MOONCAKE_DFS_FS_ADAPTER=kvclient`，断言 `CreateStorageBackend` 返回 `NOT_SUPPORTED`。
+SDK 缺失构建中，`tests/CMakeLists.txt` 给 `distributed_storage_config_test` 定义 `MOONCAKE_KVCLIENT_TEST_NO_SDK=1`；用例设置 `MOONCAKE_DFS_FS_ADAPTER=kvclient`，断言 `CreateStorageBackend` 返回 `NOT_SUPPORTED`。
 
-### 9.2 留 PR3（需 SDK）
+### 8.2 留 PR3（需 SDK）
 
-- `kvclient_object_storage_adapter_test.cpp`：`Wait` 传 0（SDK 超时）、task 级最终错误逐项传播、`MakeCacheKey` 稳定性/小端、`DeleteBatch` 守卫、错误映射。
-- 测试目标只在 SDK 存在时创建；若测试直接计算 `XXH64` 作断言，需额外链接 `Mooncake::xxhash`。
+`kvclient_object_storage_adapter_test.cpp`：`Wait` 传 0、entry 数不匹配、task 级错误逐项传播、`DeleteBatch` 守卫、错误映射。测试目标只在 SDK 存在时创建。
 
 ---
 
-## 10. 步骤 9：构建验证
+## 9. 步骤 8：构建验证
 
-### 10.1 SDK 缺失构建（PR1 主门槛）
+### 9.1 SDK 缺失构建（PR1 主门槛）
 
 ```bash
 cmake -S . -B build -DWITH_STORE=ON -DBUILD_UNIT_TESTS=ON
@@ -625,12 +462,12 @@ ctest --test-dir build --output-on-failure
 
 必须确认：
 
-- 适配器 TU 未参与编译；
-- `mooncake_store_master` 没有 kvclient 依赖；
+- 适配器 TU 未编译；
+- `mooncake_store_master` 无 kvclient 依赖；
 - 既有后端测试全绿；
-- 设置 `MOONCAKE_DFS_FS_ADAPTER=kvclient` 时工厂返回 `NOT_SUPPORTED`。
+- `MOONCAKE_DFS_FS_ADAPTER=kvclient` 时工厂返回 `NOT_SUPPORTED`。
 
-### 10.2 SDK 存在构建（打包落地后或指向 SDK 源码树）
+### 9.2 SDK 存在构建
 
 ```bash
 cmake -S . -B build-sdk -DWITH_STORE=ON -DBUILD_UNIT_TESTS=ON \
@@ -639,9 +476,9 @@ cmake -S . -B build-sdk -DWITH_STORE=ON -DBUILD_UNIT_TESTS=ON \
 cmake --build build-sdk -j"$(nproc)"
 ```
 
-确认 `MOONCAKE_HAVE_KVCLIENT_SDK` 生效、`mooncake_store_client_objects` 与 `mooncake_store` 都链到 `Mooncake::kvclient`。SDK 头文件在 `kv_semantics/include`，库在 `build/src` 或安装目录 `kv_semantics/src`。
+确认 `MOONCAKE_HAVE_KVCLIENT_SDK` 生效、`mooncake_store_client_objects` 与 `mooncake_store` 都链到 `Mooncake::kvclient`。
 
-### 10.3 提交前格式检查
+### 9.3 提交前格式检查
 
 ```bash
 pre-commit run --files <本次改动文件>
@@ -651,111 +488,42 @@ pre-commit run --files <本次改动文件>
 
 ---
 
-## 11. 步骤 10：PR 提交
+## 10. 步骤 9：PR 提交
 
 - 标题：`[Store] Add kvclient backend wiring and adapter control plane`
-- PR 描述必须写清：
+- PR 描述写清：
   - Master 未改，端到端读写不可用；
-  - `Put/PutV/PutBatch/Get/GetBatch` 返回 `NOT_SUPPORTED`；
+  - `Put/PutV/PutBatch/Get/GetBatch/Exists/ListKeys` 返回 `NOT_SUPPORTED`；
   - SDK 缺失时工厂返回 `NOT_SUPPORTED`；
   - `MOONCAKE_ENABLE_DFS=1` + oplog/snapshot 不适用于 kvclient；
-  - 适配器不设独立 `Wait` 超时，超时由 SDK 配置与其 `Status` 负责。
-- 使用 `.github/pull_request_template.md`，填写模块、类型、测试、检查清单、AI 协助披露。
-- 人工逐行审阅所有改动。
+  - 适配器不设独立 `Wait` 超时。
+- 使用 `.github/pull_request_template.md`，人工逐行审阅。
 
 ---
 
-## 12. 验收清单
+## 11. 验收清单
 
 | 项 | 通过标准 |
 | --- | --- |
 | 配置可达 | `fs_adapter_type=kvclient` 通过 `DistributedStorageConfig::Validate()` |
-| 工厂可达 | 有 SDK（pkg-config 或 SDK_ROOT/include/library 检测到）时创建 adapter；无 SDK 时 `NOT_SUPPORTED`；`REQUIRED=ON` 或设置了 `SDK_ROOT` 时缺失在 configure 失败 |
-| CMake 检测 | SDK 无 `kvclient.pc` 时仍可通过 `MOONCAKE_KVCLIENT_SDK_ROOT` / include / library 编译适配器 |
+| 工厂可达 | 有 SDK 时创建 adapter；无 SDK 时 `NOT_SUPPORTED` |
+| CMake 检测 | 无 `kvclient.pc` 时仍可经 `SDK_ROOT` / include / library 编译适配器 |
 | 注入可达 | `FileStorage::enable_dfs` 为真并调用 `SetDfsStorageBackend` |
-| Init 门禁 | 非法配置 / SDK Init 失败按预期失败；超时由 SDK 负责 |
-| task 级最终错误 | 逐项统一返回整体错误；不读取可能仍为 `OK` 的 `entryStatus` |
-| Init 重试 | 首次失败后重试不会假成功，不会撞 `RESOURCE_BUSY` |
-| 删除 | `Delete` / `DeleteBatch` 可用；未 Init 时逐项 `DFS_SERVICE_UNAVAILABLE` |
-| 读写 | 五个数据入口返回 `NOT_SUPPORTED` |
+| Init 门禁 | 非 GENERIC 或未启用 batch 协议 → `INVALID_PARAMS`；SDK Init 失败 → `DFS_SERVICE_UNAVAILABLE` |
+| 错误映射 | `NOT_FOUND` → `DFS_SERVICE_UNAVAILABLE`；entry 级 key-not-found → `OBJECT_NOT_FOUND` |
+| 删除 | `Delete` / `DeleteBatch` 可用；未 Init 时全批 `DFS_SERVICE_UNAVAILABLE` |
+| 读写 | 七个数据入口返回 `NOT_SUPPORTED` |
 | CMake | define/link 在 client objects；最终库再链；master 不链 |
 | 回归 | 既有后端与单测全绿；SDK 缺失构建无未定义符号 |
 
 ---
 
-## 13. 实现约束速查（不要照抄旧伪代码）
-
-1. **Init**：client 创建到局部变量，成功后才写成员；每次重试重新校验。
-2. **工厂**：返回 adapter 后必须包装 `DistributedStorageBackend`，不能直接 `return`。
-3. **DeleteBatch**：入口检查 `initialized_` / `kv_client_`。
-4. **Delete**：PR1 实现为 `DeleteBatch` 单条包装。
-5. **类声明**：`const char* GetName() const override`，override 全部纯虚，声明析构与注入构造。
-6. **CMake**：define 挂 `mooncake_store_client_objects`，不是 `mooncake_store_shared_objects`。
-7. **waitForCompletion**：只有 `OK` / `PARTIAL_FAILED` 读取 `entryStatus`；`TASK_NOT_FOUND` / `TIMEOUT` / `IN_PROGRESS` / `CANCELED` 非终态；其他 task 级最终错误虽为终态，但逐项统一填整体错误。
-8. **错误映射**：`NOT_FOUND`、`NOT_INITIALIZED`、`ENTRY_DELETE_FAILED` → `DFS_SERVICE_UNAVAILABLE`；只有 entry 级 key-not-found → `OBJECT_NOT_FOUND`。
-9. **配置**：`KvClientAdapterConfig` 只校验 `config_path` 非空；对象大小与 512B 对齐由 SDK 判定；超时也由 SDK 配置负责。
-10. **`MakeCacheKey`**：零值替代 `5381`；显式小端；不用 `memcpy`。
-
----
-
-## 14. 已知风险与待确认
+## 12. 已知风险
 
 | 风险 | 处理 |
 | --- | --- |
 | SDK 未打包，无 `kvclient.pc` 且头文件未安装 | 用 `MOONCAKE_KVCLIENT_SDK_ROOT` 指向源码树/安装前缀，或显式 include/library；`REQUIRED=ON` 或显式 `SDK_ROOT` 让缺失在 configure 失败 |
-| 两个本地 SDK 快照 API 不一致 | 固定 `tmp_pr1641/ucm-pr` 变体，并在 CMake 检测处记录版本 |
-| SDK 的 `Wait` 默认超时较短 | 在 SDK client 配置中按需提高 `waitTimeoutMs` / `timeoutMs`；适配器不再交叉校验或覆盖 |
-| `MOONCAKE_DISTRIBUTED_HEALTH_CHECK=1` | PR1 未实现 `CheckHealth`，会 `NOT_SUPPORTED`；文档写明必须关闭 |
-| Master 未识别 kvclient | PR1 阶段不要启用 `MOONCAKE_ENABLE_DFS=1`；端到端等 PR2 |
-| `DeleteBatch` 在 PR1 生产路径不可达 | `BatchDeleteObjects` 目前只在 `UsesKvcs()` 门内调用；PR1 通过直接调用后端/适配器验收 |
-| XXH64 非单射 | 接受碰撞风险；部署限定 key 数量级；PR3 测试名称不要写 "Injective" |
-
----
-
-## 15. 代码改动量
-
-统计范围：`Mooncake` 工作树相对 `main` 的未提交改动；不含 `Mooncake_documents` 文档。
-
-| 指标 | 数量 |
-| --- | ---: |
-| 代码文件 | 15（11 修改 + 4 新增） |
-| 物理行新增 | +602 |
-| 物理行删除 | -11 |
-
-### 15.1 分类
-
-| 类别 | 文件数 | 新增 | 删除 |
-| --- | ---: | ---: | ---: |
-| 生产代码（修改） | 9 | +95 | -11 |
-| 生产代码（新增） | 4 | +444 | 0 |
-| 测试代码 | 2 | +63 | 0 |
-| **合计** | **15** | **+602** | **-11** |
-
-### 15.2 新增文件
-
-| 文件 | 行数 |
-| --- | ---: |
-| `mooncake-store/include/storage/distributed/kvclient/kvclient_adapter_factory.h` | 16 |
-| `mooncake-store/include/storage/distributed/kvclient/kvclient_config.h` | 78 |
-| `mooncake-store/include/storage/distributed/kvclient/kvclient_object_storage_adapter.h` | 63 |
-| `mooncake-store/src/storage/distributed/kvclient/kvclient_object_storage_adapter.cpp` | 287 |
-| **合计** | **444** |
-
-### 15.3 修改文件
-
-| 文件 | 新增 | 删除 |
-| --- | ---: | ---: |
-| `mooncake-common/include/environment_variables.h` | +6 | 0 |
-| `mooncake-store/include/config/distributed_storage_config.h` | +3 | -1 |
-| `mooncake-store/include/storage/distributed/distributed_storage_backend.h` | +4 | 0 |
-| `mooncake-store/src/CMakeLists.txt` | +38 | 0 |
-| `mooncake-store/src/config/distributed_storage_config.cpp` | +14 | 0 |
-| `mooncake-store/src/config/file_storage_config.cpp` | +11 | -7 |
-| `mooncake-store/src/file_storage.cpp` | +2 | -1 |
-| `mooncake-store/src/real_client.cpp` | +3 | -2 |
-| `mooncake-store/src/storage_backend.cpp` | +14 | 0 |
-| `mooncake-store/tests/CMakeLists.txt` | +4 | 0 |
-| `mooncake-store/tests/distributed_storage_config_test.cpp` | +59 | 0 |
-| **合计** | **+158** | **-11** |
-
-> `kvclient_key_codec.h` 曾创建后合并进 `MakeCacheKey` 并删除，不计入最终行数。
+| SDK `Wait` 默认超时较短 | 在 SDK client 配置中提高 `waitTimeoutMs` / `timeoutMs`；适配器不覆盖 |
+| `MOONCAKE_DISTRIBUTED_HEALTH_CHECK=1` | PR1 未实现 `CheckHealth`，返回 `NOT_SUPPORTED`；必须关闭 |
+| Master 未识别 kvclient | PR1 不要启用 `MOONCAKE_ENABLE_DFS=1`；端到端等 PR2 |
+| `DeleteBatch` 在 PR1 生产路径不可达 | Client 删除路径到 PR2/PR3 才接入；PR1 通过直接调用后端/适配器验收 |

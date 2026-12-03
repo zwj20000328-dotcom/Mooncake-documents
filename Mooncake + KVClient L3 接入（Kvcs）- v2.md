@@ -1,5 +1,7 @@
 # Mooncake + KVClient L3 接入（Kvcs）v2
 
+> **历史归档，已被 v3 取代。** 本文保留设计期原貌，图表与描述不反映当前代码。以 `Mooncake + KVClient L3 接入（Kvcs）- v3.md` 为准。
+
 更新日期：2026-11-10。本文取代 `Mooncake + KVClient L3 接入（Kvcs）.md`（v1，2026-11-06）。
 
 代码核对基线：Mooncake `77689203`；KVClient SDK `e6717d04`（v1 声称的 `e25e7e1a` 在本地仓库不存在，不可核对）。

@@ -1,8 +1,8 @@
 # Mooncake + KVClient L3 接入设计方案
 
-版本：v6.0（文件名沿用 v3）　更新日期：2026-12-01
+版本：v6.0（文件名沿用 v3）　更新日期：2026-12-03
 
-代码核对基线：分支 `Mooncake_l3_pr2` @ `4b7c5e12` + 工作区未提交改动。全文行号以该状态为准，升级基线后需重新锚定。
+代码核对基线：分支 `pr2-on-feat` @ `3a64f2f7`。全文行号以该状态为准，升级基线后需重新锚定。
 
 标注约定：**【PR3】** = 未落地；**【未实现】** = 设计目标；**裁决 D-n** = 已拍板且代码保持现状（§0.2）。
 
@@ -15,19 +15,19 @@
 | PR | 范围 | 状态 |
 | --- | --- | --- |
 | **PR1** | 配置与构建接线 + 适配器控制面（`Init` / `Delete` / `DeleteBatch` / `ToErrorCode` / `waitForCompletion`） | 已提交 |
-| **PR2** | 适配器数据面（`PutBatch` / `GetBatch` / `Exists`）+ 内存注册（`RegisterMemory` / `UnregisterMemory`）+ GPU 写 staging + 单元测试（Master 门控已随 PR1 同步） | 工作区已实现，未提交 |
+| **PR2** | 适配器数据面（`PutBatch` / `GetBatch` / `Exists`）+ 内存注册（`RegisterMemory` / `UnregisterMemory`）+ GPU 写 staging + 单元测试（Master 门控已随 PR1 同步） | 已提交（`pr2-on-feat`） |
 | **PR3** | 删除语义（value-first） | 部分落地 |
 
 **PR3 现状**（`client_service.cpp`）：
 
 | 项 | 现值 | 状态 |
 | --- | --- | --- |
-| `ReconcileMissingKvcsReplica` 改名 | `ReconcileMissingKvReplica`（`:5585-5611`） | 已落地 |
-| miss 清理门控 | `UsesObjectStorage()`（`:5588`） | 已落地 |
-| `Remove` 单 key | 走 `BatchRemove`（`:3929-3936`） | 已落地 |
-| `RemoveAll` / `RemoveByRegex` | kvclient 返回 `NOT_SUPPORTED`（`:3954-3960`、`:3979-3982`） | 已落地 |
-| `AttachHostId` | kvclient 下夹 `dfs_replica_num = 1`（`:602-611`） | 已落地 |
-| **`BatchRemove` 删除顺序** | **先删元数据，再删 value**（`:3996-4037`） | **未落地** |
+| `ReconcileMissingKvcsReplica` 改名 | `ReconcileMissingKvReplica`（`:5507-5533`） | 已落地 |
+| miss 清理门控 | `UsesObjectStorage()`（`:5510`） | 已落地 |
+| `Remove` 单 key | 走 `BatchRemove`（`:3861-3865`） | 已落地 |
+| `RemoveAll` / `RemoveByRegex` | kvclient 返回 `NOT_SUPPORTED`（`:3887-3889`、`:3909-3911`） | 已落地 |
+| `AttachHostId` | kvclient 下夹 `dfs_replica_num = 1`（`:554-560`） | 已落地 |
+| **`BatchRemove` 删除顺序** | **先删元数据，再删 value**（`:3925-3966`） | **未落地** |
 
 `BatchRemove` 当前对 KVCS 与 kvclient 共用 metadata-first：先 `master_client_.BatchRemove`，成功项再 `BatchDeleteObjects`。kvclient 下 value 删除失败时元数据已删、value 永久泄漏且无法重试。
 
@@ -46,9 +46,9 @@
 
 ### 1.1.1 背景
 
-L3 的 `DistributedStorageBackend` 已支持 `hf3fs` / `posix` / `oss` / `s3` / `kvcs-lowlevel`。对象存储类后端（oss / s3 / kvcs-lowlevel）只依赖 `UsesObjectStorage()`，通过 `ObjectStorageAdapter` 按逻辑 key 读写；Master 只维护「key → 逻辑 DFS 副本」目录，不做字节级 offset 分配。
+L3 的 `DistributedStorageBackend` 已支持 `hf3fs` / `posix` / `oss` / `s3` / `kvcs-lowlevel`。对象存储类后端只依赖 `UsesObjectStorage()`，经 `ObjectStorageAdapter` 按逻辑 key 读写；Master 只维护「key → 逻辑 DFS 副本」目录。
 
-本方案把远端 KV 存储（KVClient SDK，Host RDMA 直连）接入为共享 L3。
+本方案把 KVClient SDK（Host RDMA 直连）接入为共享 L3。
 
 ### 1.1.2 要点
 
@@ -89,7 +89,7 @@ L3 的 `DistributedStorageBackend` 已支持 `hf3fs` / `posix` / `oss` / `s3` / 
 | `GetRange` | 基类默认 `NOT_SUPPORTED` |
 | key 枚举 | `ListKeys` → `NOT_SUPPORTED` |
 | `RemoveAll` / `RemoveByRegex` | kvclient → `NOT_SUPPORTED`，元数据不删（已落地） |
-| 元数据恢复 | `enable_oplog=true` + kvclient 启动期 `throw std::invalid_argument`（`master_service.cpp:916-928`） |
+| 元数据恢复 | `enable_oplog=true` + kvclient 启动期 `throw std::invalid_argument`（`master_service.cpp:907-919`） |
 | 容量水位淘汰 | Master 不建 capacity provider、不启淘汰 |
 | 多租户 | `DistributedStorageConfig::Validate()` 要求 `single_tenant=true`（`distributed_storage_config.cpp:78-92`） |
 | 多 slice 读 | 后端 staging 未注册，`FindHandle` 拒绝（§5） |
@@ -105,7 +105,7 @@ L3 的 `DistributedStorageBackend` 已支持 `hf3fs` / `posix` / `oss` / `s3` / 
 
 `KvClientObjectStorageAdapter` 与 `KvcsObjectStorageAdapter` 平级，同实现 `ObjectStorageAdapter`，由工厂按 `fs_adapter_type` 创建。
 
-实线为调用与 I/O，虚线为元数据交互。灰色为复用，黄色为修改，绿色为新增。
+实线=调用与 I/O，虚线=元数据交互；灰=复用，黄=修改，绿=新增。
 
 ```mermaid
 flowchart TB
@@ -211,8 +211,12 @@ classDiagram
         +UnregisterObjectMemory(ptr)
     }
     class ObjectStorageAdapter {
+        +Put(key, data)
+        +PutV(key, iov, iovcnt)
         +PutBatch(requests)
+        +Get(key, buf, len)
         +GetBatch(requests)
+        +Delete(key)
         +DeleteBatch(keys)
         +Exists(key)
         +ListKeys()
@@ -228,17 +232,23 @@ classDiagram
         -initialized_
         -regions_mutex_
         -regions_
-        +Init()
+        +Put(key, data)
+        +PutV(key, iov, iovcnt)
         +PutBatch(requests)
+        +Get(key, buf, len)
         +GetBatch(requests)
         +Exists(key)
+        +Delete(key)
         +DeleteBatch(keys)
+        +ListKeys()
+        +Init()
         +RegisterMemory(ptr, size, permanent)
         +UnregisterMemory(ptr)
+        +GetName()
+        +~KvClientObjectStorageAdapter()
         -FindHandle(ptr, size)
         -waitForCompletion(task_id, entry_count)
         -ToErrorCode(status)
-        -ToWriteErrorCode(status)
     }
     class Region {
         +base
@@ -273,7 +283,7 @@ classDiagram
     KvClientObjectStorageAdapter *-- SdkKvClient : "持有 SDK 实例"
     KvClientObjectStorageAdapter *-- Region : "regions_"
     KvClientObjectStorageAdapter ..> SdkKvClientConfig : "LoadFromFile"
-    SdkKvClientConfig ..> SdkKvClient : "Init(config)"
+    KvClientObjectStorageAdapter ..> SdkKvClient : "Init(cfg)"
     DistributedStorageConfig ..> KvClientObjectStorageAdapter : "工厂按配置创建"
 
     style DistributedStorageConfig fill:#fff4cc,stroke:#b58105,color:#111827
@@ -292,10 +302,10 @@ classDiagram
 | --- | --- | --- |
 | `DistributedStorageConfig` | `UsesObjectStorage()` 加入 `"kvclient"`；新增平级 `UsesKvClient()`（`distributed_storage_config.h:27-33`）；`Validate()` 增加 kvclient 分支（`distributed_storage_config.cpp:78-92`） | PR1 |
 | `KvClientAdapterConfig` | header-only，不含 SDK 头（`kvclient_config.h`，31 行）；只有 `config_path` | PR1 |
-| `CreateStorageBackend` | `UsesKvClient()` 分支包在 `#ifdef MOONCAKE_HAVE_KVCLIENT_SDK`（`storage_backend.cpp:6783-6792`） | PR1 |
-| `FileStorage` | `enable_dfs` 加入 `UsesKvClient()` 并注入后端（`file_storage.cpp:162-166`） | PR1 |
-| `DistributedStorageBackend` | 新增 `UsesKvClient()` 与注册转发（`distributed_storage_backend.h:70-98`） | PR2 |
-| `ObjectStorageAdapter` | 新增 `RegisterMemory` / `UnregisterMemory` 虚函数，默认 `NOT_SUPPORTED`（`object_storage_adapter.h:115-125`） | PR2 |
+| `CreateStorageBackend` | `UsesKvClient()` 分支包在 `#ifdef MOONCAKE_HAVE_KVCLIENT_SDK`（`storage_backend.cpp:7220-7229`） | PR1 |
+| `FileStorage` | `enable_dfs` 加入 `UsesKvClient()` 并注入后端（`file_storage.cpp:164-166`） | PR1 |
+| `DistributedStorageBackend` | 新增 `UsesKvClient()` 与注册转发（`distributed_storage_backend.h:78-96`） | PR2 |
+| `ObjectStorageAdapter` | 新增 `RegisterMemory` / `UnregisterMemory` 虚函数，默认 `NOT_SUPPORTED`（`object_storage_adapter.h:136-145`） | PR2 |
 | `KvClientObjectStorageAdapter` | 新增；控制面 PR1，数据面与 Region 表 PR2（§3.2） | PR1+PR2 |
 | `Client` | 新增 `RegisterDfsMemory` / `UnregisterDfsMemory` / `SetDfsStagingAllocator`；`WriteDfsReplicas` arena staging | PR2 |
 | `Client` 删除语义 | `BatchRemove` value-first | **【PR3】** |
@@ -331,7 +341,6 @@ classDiagram
         +FromEnvironment()
     }
     class ObjectMetadata["ObjectMetadata"] {
-        +user_key
         +client_id
         +VisitReplicas(...)
         +GrantReadLease(...)
@@ -373,7 +382,7 @@ classDiagram
 
 | 类 | 改动与职责 | 状态 |
 | --- | --- | --- |
-| `MasterService` | 新增私有 `use_kvclient_`（`master_service.h:2070`）。改动：`enable_dfs_`（`:853-854`）、初始化分支（`:916-928`）、descriptor 铸造（`:5078-5082`）、`PrepareWriteStart`（`:5236-5244`）、`EvictDiskReplicaImpl` 白名单（`:6437-6441`、`:6455-6458`） | PR1（同步） |
+| `MasterService` | 新增私有 `use_kvclient_`（`master_service.h:2089`）。改动：`enable_dfs_`（`:844-845`）、初始化分支（`:907-919`）、descriptor 铸造（`:5061-5063`）、`PrepareWriteStart`（`:5225`）、`EvictDiskReplicaImpl` 白名单（`:6426`、`:6443`） | PR1（同步） |
 | `DistributedStorageConfig` | 提供平级谓词 | PR1 |
 | `ObjectMetadata` / `Replica` | 保存副本身份、状态与读取租约 | 复用 |
 | `Replica::Descriptor` | kvclient 下 `file_path` 空、`offset=0`、`shard_idx=-1`、`object_size=aligned_size=N` | PR1（同步） |
@@ -387,7 +396,7 @@ flowchart TB
     C1["① Client::Put<br/>key、CPU slices、replica config"]
 
     subgraph MasterStart["Master：申请"]
-        START["② PutStart / PrepareWriteStart<br/>不预检请求参数"]
+        START["② PutStart / PrepareWriteStart<br/>参数校验、准入"]
         ALLOC["分配 MEMORY 副本<br/>铸造逻辑 DFS 描述符"]
         META["记录写入 Client、长度、ReplicaID<br/>状态 PROCESSING"]
         START --> ALLOC --> META
@@ -400,7 +409,7 @@ flowchart TB
         W["⑥ WriteDfsReplicas<br/>key + 描述符 + CPU slices<br/>设备切片 D2H 进已注册 arena"]
         B["DistributedStorageBackend::BatchWrite<br/>校验总长 == object_size<br/>slice → iovec"]
         O["KvClientObjectStorageAdapter::PutBatch<br/>守卫 + 连续性校验 + FindHandle"]
-        D["⑦ StoreAsync → Wait<br/>逐项 ToWriteErrorCode"]
+        D["⑦ StoreAsync → Wait<br/>逐项 to_error"]
         J{"⑧ memory 与 dfs 全部成功<br/>且分配数量符合配置?"}
         END["⑨ PutEnd(ALL)"]
         REVOKE["⑨ PutRevoke(ALL)"]
@@ -475,9 +484,7 @@ flowchart TB
     CHECK --> RETURN
 ```
 
-`Client::Query` 用本地查询起始时间 + `lease_ttl_ms` 计算截止时间，`GetBatch` 返回后检查有效期。
-
-多 slice 读时后端分配的 staging 是普通内存，未注册；`FindHandle` 会返回 `INVALID_PARAMS`（§5）。
+`Client::Query` 用本地查询起始时间 + `lease_ttl_ms` 计算截止，`GetBatch` 返回后检查有效期。
 
 ### 2.2.3 删除流程（S3）
 
@@ -485,17 +492,17 @@ flowchart TB
 
 | 步骤 | 代码 | 结果 |
 | --- | --- | --- |
-| 1 | `Client::BatchRemove` → `master_client_.BatchRemove`（`:4002`） | 成功项元数据已删 |
-| 2 | 对成功项 `BatchDeleteObjects`（`:4016-4031`） | 调 `DeleteBatch` |
+| 1 | `Client::BatchRemove` → `master_client_.BatchRemove`（`:3931`） | 成功项元数据已删 |
+| 2 | 对成功项 `BatchDeleteObjects`（`:3945-3961`） | 调 `DeleteBatch` |
 | 3 | value 删除失败 | 仅覆盖该 key 结果；元数据已删，**value 永久泄漏** |
 
-**适配器 `DeleteBatch` 契约**（`:280-311`）：只传 key，不注册；任一空 key 使**整批**返回 `INVALID_PARAMS`；成功 = `OK` 或 `CQE_KEY_NOT_EXIST`。
+**适配器 `DeleteBatch` 契约**（`:267-298`）：只传 key，不注册；任一空 key 使**整批**返回 `INVALID_PARAMS`；成功 = `OK` 或 `CQE_KEY_NOT_EXIST`。
 
 **PR3 目标**：先删 value，仅成功项（含幂等 not-found）删元数据；失败项 value 与元数据同时保留，可重试。
 
 ### 2.2.4 Upsert 流程（S4）
 
-Upsert 与 Put 共用 `PrepareWriteStart`（`:5236-5244`）和 `AllocateReplicas`（`:5077-5083`），无需额外门控。
+Upsert 与 Put 共用 `PrepareWriteStart`（`master_service.cpp:5225`）和 `AllocateReplicas`（`master_service.cpp:4858`），无需额外门控。
 
 ```mermaid
 flowchart TB
@@ -533,8 +540,8 @@ flowchart TB
 
 | 调用方 | 时机 | `permanent` | 失败处理 |
 | --- | --- | --- | --- |
-| arena（`client_buffer_allocator_`） | `RealClient::setup_internal`，`file_storage_->Init()` 成功后（`real_client.cpp:1660-1669`），门控 `enable_kvclient && client_buffer_allocator_` | true | `LOG(ERROR)` 并返回错误，**setup 失败** |
-| 用户 buffer | `register_buffer_internal`（`:4892-4897`） | false | 仅 `VLOG(1)`；TE 注册仍成功，后续对该 buffer 的写被拒绝 |
+| arena（`client_buffer_allocator_`） | `RealClient::setup_internal`，`file_storage_->Init()` 成功后（`real_client.cpp:1661-1670`），门控 `enable_kvclient && client_buffer_allocator_` | true | `LOG(ERROR)` 并返回错误，**setup 失败** |
+| 用户 buffer | `register_buffer_internal`（`:4895-4899`） | false | 仅 `VLOG(1)`；TE 注册仍成功，后续对该 buffer 的写被拒绝 |
 
 ```mermaid
 sequenceDiagram
@@ -546,9 +553,9 @@ sequenceDiagram
     participant AD as KvClientObjectStorageAdapter
     participant SDK as kv::KvClient
 
-    RC->>C: SetDfsStagingAllocator(client_buffer_allocator_)<br/>real_client.cpp:1270
-    RC->>FS: 构造 FileStorage（enable_kvclient 强制 kDistributed）<br/>real_client.cpp:1641-1653
-    RC->>FS: file_storage_->Init()（:1654）
+    RC->>C: SetDfsStagingAllocator(client_buffer_allocator_)<br/>real_client.cpp:1271
+    RC->>FS: 构造 FileStorage（enable_kvclient 强制 kDistributed）<br/>real_client.cpp:1642-1653
+    RC->>FS: file_storage_->Init()（:1655）
     FS->>FS: RegisterLocalMemory
     FS->>BE: Init()
     BE->>AD: Init()
@@ -562,8 +569,8 @@ sequenceDiagram
     RC->>C: RegisterDfsMemory(base, size, true)
     C->>BE: RegisterObjectMemory(ptr, size, true)
     BE->>AD: RegisterMemory(ptr, size, true)
-    AD->>AD: 拒绝空指针 / size==0 / 设备指针
-    AD->>SDK: RegisterRegions({HOST, ptr, size}, out)
+    AD->>AD: 已初始化检查；拒绝空指针 / size==0 / 设备指针
+    AD->>SDK: RegisterRegions({HOST, ptr, size, -1, -1}, out)
     alt 失败、out.size()!=1 或 handle 无效
         AD-->>RC: DFS_SERVICE_UNAVAILABLE
         Note over RC: LOG(ERROR)，setup 返回错误
@@ -588,11 +595,11 @@ sequenceDiagram
     participant SDK as kv::KvClient
 
     C->>C: 预扫描 total_bytes / has_device_slice
-    alt kvclient 且含设备切片
+    alt has_device_slice && dfs_staging_allocator_ && UsesKvClient() && total_bytes>0
         C->>C: 分配一个连续 arena 块，逐切片 CopyToHost<br/>失败 → TRANSFER_FAIL；无块 → NO_AVAILABLE_HANDLE
     end
     C->>BE: BatchWrite(DfsWriteRequest{key, descriptor, slices})
-    BE->>BE: total == object_size；slices → iovec（:774-812）
+    BE->>BE: total == object_size；slices → iovec（:776-812）
     BE->>AD: PutBatch(requests)
     loop 每条
         AD->>AD: 守卫：空 key / iov 空 / iovcnt<=0 / 同批重复 key
@@ -607,20 +614,20 @@ sequenceDiagram
     alt entries 非空
         AD->>SDK: StoreAsync(entries, task_id)
         alt 提交失败
-            AD->>AD: 参与项 ToWriteErrorCode(submit)
+            AD->>AD: 参与项 to_error(submit)
         else 已受理
             AD->>SDK: Wait(task_id, 0, result)
             AD->>AD: OK/PARTIAL_FAILED → 读 entryStatus<br/>其余 → task 状态填满每项
-            AD->>AD: 逐项 ToWriteErrorCode；按 indices 回填
+            AD->>AD: 逐项 to_error；按 indices 回填
         end
     end
     AD-->>BE: 逐项 expected
     BE-->>C: 按 request_indices 回填
 ```
 
-**校验顺序**：空 key / iov 形状 → 同批重复 key → 逐段连续性与溢出 → `FindHandle` → 占位 `seen.insert`。重复 key 用 logical key 字符串比较；第一项被接受后，第二项才判重。
+重复 key 用 logical key 比较；仅已接受项占 `seen` 槽位。
 
-**GPU staging**（`client_service.cpp:3202-3237`）：仅 `has_device_slice && dfs_staging_allocator_ && UsesKvClient() && total_bytes>0` 时分配**每 key 一个连续 arena 块**，逐 slice `CopyToHost` 到递增偏移（host slice memcpy，设备 slice D2H），`host_slices` 指向块内。`arena_handles` 声明在函数作用域，保证块存活到 `BatchWrite` 之后。无块且为 kvclient 设备写 → `NO_AVAILABLE_HANDLE`，**无 pinned-pool 回退**。其余情况（含 kvclient host-only）走原路径：host slice 透传，设备 slice 经 pinned-pool。
+**GPU staging**（`client_service.cpp:3121-3166`）：仅 `has_device_slice && dfs_staging_allocator_ && UsesKvClient() && total_bytes>0` 时分配**每 key 一个连续 arena 块**；无块且为 kvclient 设备写 → `NO_AVAILABLE_HANDLE`，无 pinned-pool 回退。详见 §3.2.4。
 
 ### 2.3.3 读取阶段
 
@@ -633,7 +640,7 @@ sequenceDiagram
     participant SDK as kv::KvClient
 
     C->>BE: BatchRead(key, descriptor, slices)
-    BE->>BE: ValidateReadRequest；单 slice 用 slices[0].ptr<br/>多 slice 分配 staging（:1052-1068）
+    BE->>BE: ValidateReadRequest；单 slice 用 slices[0].ptr<br/>多 slice 分配 staging（:1063-1127）
     BE->>AD: GetBatch({key, buffer, size=N})
     loop 每条
         AD->>AD: 守卫：空 key / buffer 空 / size==0
@@ -664,8 +671,8 @@ SDK 不暴露实际传输字节数，成功项返回**请求长度**；截断读
 
 不注册、不注销。
 
-- 适配器 `DeleteBatch`（`:280-311`）：未初始化 → 逐项 `DFS_SERVICE_UNAVAILABLE`；空 key → **整批** `INVALID_PARAMS`；`DeleteAsync` → `Wait`；`OK` / `CQE_KEY_NOT_EXIST` → 成功；其余 `ToErrorCode`（`ENTRY_DELETE_FAILED` → `DFS_SERVICE_UNAVAILABLE`）。
-- `Delete` 单 key（`:272-278`）包装成长度 1 的 `DeleteBatch`。
+- 适配器 `DeleteBatch`（`:267-298`）：未初始化 → 逐项 `DFS_SERVICE_UNAVAILABLE`；空 key → **整批** `INVALID_PARAMS`；`DeleteAsync` → `Wait`；`OK` / `CQE_KEY_NOT_EXIST` → 成功；其余 `ToErrorCode`（`ENTRY_DELETE_FAILED` → `DFS_SERVICE_UNAVAILABLE`）。
+- `Delete` 单 key（`:259-265`）包装成长度 1 的 `DeleteBatch`。
 - Client 编排见 §2.2.3；value-first 属 **【PR3】**。
 
 ### 2.3.5 miss 清理
@@ -680,10 +687,10 @@ sequenceDiagram
     participant M as MasterService
 
     Note over C: GetBatch 逐项返回 OBJECT_NOT_FOUND
-    C->>C: ReconcileMissingKvReplica<br/>门控 UsesObjectStorage && is_dfs_replica && 已解析 tenant<br/>client_service.cpp:5585-5591
+    C->>C: ReconcileMissingKvReplica<br/>门控 UsesObjectStorage && is_dfs_replica && 已解析 tenant<br/>client_service.cpp:5507-5513
     C->>MC: EvictDiskReplicaIfCurrent(key, tenant, DFS, ReplicaID)
     MC->>M: RPC
-    M->>M: 白名单：DFS && expected_replica_id != nullptr<br/>&& (use_kvcs_ || use_kvclient_)<br/>master_service.cpp:6437-6456
+    M->>M: 白名单：DFS && expected_replica_id != nullptr<br/>&& (use_kvcs_ || use_kvclient_)<br/>master_service.cpp:6424-6445
     alt ReplicaID 匹配
         M->>M: 删除该 DFS 记录
         M-->>C: true
@@ -699,7 +706,7 @@ task 级 `NOT_FOUND` 映射为 `DFS_SERVICE_UNAVAILABLE`，不触发清理。
 
 析构函数（`:41-59`）：取走全部 `regions_`，一次 `UnregisterRegions(handles)`（失败仅 `LOG(WARNING)`），然后 `Shutdown()`。无独立 `Shutdown()` 方法。同步 I/O 在返回前已结束，析构时没有在途 batch。
 
-`RealClient` teardown 先 `SetDfsStagingAllocator(nullptr)`（`real_client.cpp:2023`），再注销 TE 本地内存。
+`RealClient` teardown 先 `SetDfsStagingAllocator(nullptr)`（`real_client.cpp:2024`），再注销 TE 本地内存。
 
 ## 2.4 SFMEA
 
@@ -718,10 +725,10 @@ task 级 `NOT_FOUND` 映射为 `DFS_SERVICE_UNAVAILABLE`，不触发清理。
 | SFMEA-09 | 读 entry 级 key-not-found | 对象不存在 | `ENTRY_KEY_NOT_FOUND` / `ENTRY_DATA_NOT_EXIST` / `CQE_KEY_NOT_EXIST` → `OBJECT_NOT_FOUND`；**task 级 `NOT_FOUND` 不映射**（路由/视图错误 → `DFS_SERVICE_UNAVAILABLE`）。已落地 |
 | SFMEA-10 | 删除中间态 | 已发布对象不可读或 value 泄漏 | 当前 metadata-first：value 删除失败 → 元数据已删、value 泄漏。value-first **【PR3】** |
 | SFMEA-11 | 迟到 Delete 误删同 key 新 value | 读到错数据 | 无专门机制；调用方串行化同 key 删除/重建。`StoreAsync` 覆盖写不预删 |
-| SFMEA-12 | `RemoveAll` / `RemoveByRegex` | 只删元数据会泄漏整个 L3 | kvclient 返回 `NOT_SUPPORTED`，元数据不删（`:3954-3960`、`:3979-3982`）。已落地 |
-| SFMEA-13 | `enable_oplog=true` + kvclient | 目录不可恢复 | 启动期 `LOG(ERROR)` + `throw std::invalid_argument`（`:916-928`）。已落地 |
+| SFMEA-12 | `RemoveAll` / `RemoveByRegex` | 只删元数据会泄漏整个 L3 | kvclient 返回 `NOT_SUPPORTED`，元数据不删（`:3887-3889`、`:3909-3911`）。已落地 |
+| SFMEA-13 | `enable_oplog=true` + kvclient | 目录不可恢复 | 启动期 `LOG(ERROR)` + `throw std::invalid_argument`（`:907-919`）。已落地 |
 | SFMEA-14 | miss 清理 CAS 不匹配（读到 R1，目录已是 R2） | 无 | `EvictDiskReplicaIfCurrent` 返回 false，R2 保留。已落地 |
-| SFMEA-15 | 注销失败 | SDK 仍映射该 buffer | Region 保留、错误上报，可重试；调用方不得释放/重映射。已落地（测试 `FailedUnregisterKeepsRegionAndIsRetryable`） |
+| SFMEA-15 | 注销失败 | SDK 仍映射该 buffer | Region 保留、错误上报，可重试；调用方不得释放/重映射。已落地（测试 `ArenaIsPermanentAndUnregisterFailureIsRetryable`） |
 | SFMEA-16 | 读回长度不足 | 数据不完整 | 适配器成功项返回请求长度；SDK 无实际字节数，**截断不可检测**，靠上层 checksum |
 | SFMEA-17 | SDK 配置的 key 解析引擎非 GENERIC | key 语义变化 | `Init` 校验 `engine==GENERIC`，否则 `INVALID_PARAMS`。已落地 |
 | SFMEA-18 | 注册失败、空 key、N==0、同批重复 | 整批未提交或单条失败 | 注册失败只拒该条；第一项成功后才占重复槽。已落地 |
@@ -729,7 +736,7 @@ task 级 `NOT_FOUND` 映射为 `DFS_SERVICE_UNAVAILABLE`，不触发清理。
 | SFMEA-20 | 调用方未注册就 Put/Get | I/O 失败 | `FindHandle` 未命中 → `INVALID_PARAMS`，不提交。已落地 |
 | SFMEA-21 | value 长度不满足 SDK 协议（512B 对齐、非 0、≤0xFFFFFF） | SDK 拒绝；大批次可能假 OK | 裁决 D-1：适配器不校验不补齐。部署由调用方保证（§6.1） |
 | SFMEA-22 | `enable_health_check=true` | 后端 `Init` 失败 | 裁决 D-2：不 override；保持开关为 false（§6.2） |
-| SFMEA-23 | 写路径把 entry miss 码当对象不存在 | 写失败被误分类 | `ToWriteErrorCode` 把 `CQE_WRITE_FAULT` / `ENTRY_KEY_NOT_FOUND` / `ENTRY_DATA_NOT_EXIST` → `FILE_WRITE_FAIL`，其余委托 `ToErrorCode`。已落地 |
+| SFMEA-23 | 写路径把 entry miss 码当对象不存在 | 写失败被误分类 | `PutBatch` 内局部 `to_error` 把 `CQE_WRITE_FAULT` / `ENTRY_KEY_NOT_FOUND` / `ENTRY_DATA_NOT_EXIST` → `FILE_WRITE_FAIL`，其余委托 `ToErrorCode`。已落地 |
 | SFMEA-24 | SDK 空视图返回 OK 但零注册 | 以为注册成功 | 校验 `registered.size()==1` 且 handle 有效，否则 `DFS_SERVICE_UNAVAILABLE`。已落地 |
 
 ## 2.5 日志与可观测性（现状）
@@ -737,10 +744,10 @@ task 级 `NOT_FOUND` 映射为 `DFS_SERVICE_UNAVAILABLE`，不触发清理。
 | 位置 | 内容 |
 | --- | --- |
 | `Init` 成功（`:92`） | `LOG(INFO)`，不含 SDK 版本 |
-| 单条注销失败（`:53-56`、`:260-262`） | `LOG(WARNING/ERROR)`，含句柄数或指针与 error message |
+| 单条注销失败（`:53-56`、`:247-249`） | `LOG(WARNING/ERROR)`，含句柄数或指针与 error message |
 | 批量注销失败（析构） | `LOG(WARNING)` |
-| 启动期 arena 注册失败（`real_client.cpp:1665`） | `LOG(ERROR)`，setup 失败 |
-| 用户 buffer 注册失败（`real_client.cpp:4894`） | `VLOG(1)` |
+| 启动期 arena 注册失败（`real_client.cpp:1666`） | `LOG(ERROR)`，setup 失败 |
+| 用户 buffer 注册失败（`real_client.cpp:4897`） | `VLOG(1)` |
 
 无 metric，无 `cache_key` / `task_id` / `buffer_addr` 结构化字段。key 碰撞在生产上不可事后诊断，只能开 `MOONCAKE_STORE_CHECKSUM` 间接发现。
 
@@ -763,14 +770,12 @@ SDK 的 GENERIC resolver 在 `Resolve()` 时执行 `XXH64(identity, seed=5381)`�
 - SDK 不映射全零 hash（概率 2^-64），适配器也不处理。
 - 碰撞无 fingerprint；诊断依赖上层 checksum。
 
-适配器不引用 SDK 内部行号。
-
 ## 3.2 shard-2：适配器
 
 文件：
 
-- `mooncake-store/include/storage/distributed/kvclient/kvclient_object_storage_adapter.h`（77 行）
-- `mooncake-store/src/storage/distributed/kvclient/kvclient_object_storage_adapter.cpp`（529 行）
+- `mooncake-store/include/storage/distributed/kvclient/kvclient_object_storage_adapter.h`（76 行）
+- `mooncake-store/src/storage/distributed/kvclient/kvclient_object_storage_adapter.cpp`（527 行）
 - `kvclient_config.h`（31 行）
 - `kvclient_adapter_factory.h`（15 行）
 
@@ -804,7 +809,6 @@ class KvClientObjectStorageAdapter final : public ObjectStorageAdapter {
 
     Completion waitForCompletion(kv::TaskId task_id, size_t entry_count);
     static ErrorCode ToErrorCode(const kv::Status& status);
-    static ErrorCode ToWriteErrorCode(const kv::Status& status);
     tl::expected<kv::MRHandle, ErrorCode> FindHandle(void* ptr,
                                                      size_t size) const;
 
@@ -817,57 +821,56 @@ class KvClientObjectStorageAdapter final : public ObjectStorageAdapter {
 };
 ```
 
-无 `OpKind`、`arena_`、`PendingBuffers`、`ReclaimBuffers`、`quarantined_`、`RegisterBuffers` / `UnregisterBuffers`。
+无 `OpKind`、`arena_`、`PendingBuffers`、`ReclaimBuffers`、`quarantined_pages_`、`Region::owner`、`RegisterBuffers` / `UnregisterBuffers`、`ToWriteErrorCode`（写路径改为 `PutBatch` 内局部 lambda `to_error`）。
 
 ### 3.2.2 内存注册模型
 
 | 项 | 规则 |
 | --- | --- |
 | 注册入口 | 只有 `RegisterMemory(ptr, size, permanent)`；`Init` 不注册 |
-| 校验 | `kv_client_` 非空、`ptr` 非空、`size > 0`；设备指针（`FindDeviceForPointer` 命中）→ `NOT_SUPPORTED` |
+| 校验 | 已初始化且 `kv_client_` 非空、`ptr` 非空、`size > 0`；设备指针（`FindDeviceForPointer` 命中）→ `NOT_SUPPORTED` |
 | SDK 调用 | 一次 `RegisterRegions({{HOST, ptr, size, -1, -1}}, out)` |
 | 成功判定 | `status.ok() && out.size()==1 && handle != kInvalidMRHandle`；空视图返回 OK 但零注册视为失败 |
 | 写入表 | 追加 `Region{base, size, handle, permanent}`；**不去重**，同地址可注册多次 |
 | 查找 | `FindHandle` 纯查表：`offset = addr - base`，`offset <= region.size && size_req <= region.size - offset`；未命中 → `INVALID_PARAMS` |
-| 注销 | 只找 `!permanent && base == ptr`；未找到 → 成功（幂等）；先调 SDK，成功后才删表；失败保留 Region 并返回 `DFS_SERVICE_UNAVAILABLE` |
+| 注销 | `ptr` 空或未初始化 → `INVALID_PARAMS`；只找 `!permanent && base == ptr`，未找到 → 成功（幂等）；先调 SDK，成功后才删表；失败保留 Region 并返回 `DFS_SERVICE_UNAVAILABLE` |
 | permanent | arena 专用，`UnregisterMemory` 永不删除 |
 | 析构 | 一次批量注销 `regions_` 中全部 handle，再 `Shutdown()` |
 
-**arena 注册者**是 `RealClient`：`client_buffer_allocator_->getBase()/size()`，`permanent=true`。适配器只持有 handle。GPU staging 与普通写都落在这块已注册内存上。
+**arena 注册者**是 `RealClient`（`client_buffer_allocator_` 的 base/size，`permanent=true`）；适配器只持有 handle。
 
 ### 3.2.3 数据路径
 
 | 操作 | 守卫 | SDK | 结果 |
 | --- | --- | --- | --- |
-| `Put` | 包装 `PutV` → `PutBatch` | `StoreAsync` | 逐项 `ToWriteErrorCode` |
+| `Put` | 包装 `PutV` → `PutBatch` | `StoreAsync` | 逐项 `to_error` |
 | `PutV` | 包装 `PutBatch` | 同上 | 同上 |
-| `PutBatch` | 空 key、`iov==nullptr`、`iovcnt<=0`、同批重复 key、每段非空/非零/无溢出/**物理连续**、total>0、`FindHandle` | 整批一次 `StoreAsync` | 按 `indices` 回填；提交失败只覆盖参与项 |
+| `PutBatch` | 空 key、`iov==nullptr`、`iovcnt<=0`、同批重复 key、每段非空/非零/无溢出/**物理连续**、total>0、`FindHandle` | 整批一次 `StoreAsync` | 按 `indices` 回填；提交失败只覆盖参与项（`to_error`） |
 | `Get` | 包装 `GetBatch` | `LoadAsync` | 成功返回请求长度 |
 | `GetBatch` | 空 key、`buffer==nullptr`、`size==0`、`FindHandle` | 整批一次 `LoadAsync` | 逐项映射 |
 | `Delete` | 包装 `DeleteBatch` | `DeleteAsync` | 结果取首项 |
 | `DeleteBatch` | 未初始化逐项失败；空 key → 整批 `INVALID_PARAMS` | 整批一次 `DeleteAsync` | `OK`/`CQE_KEY_NOT_EXIST` 成功 |
 | `Exists` | 空 key | `QueryAsync` | `ENTRY_KEY_EXIST` → true；`ENTRY_KEY_NOT_EXIST` → false；其余错误 |
 
-**完成路径**：`Wait(task_id, 0, result)`。`0` 用 SDK 默认超时。`code = wait_status.ok() ? result.status.code : wait_status.code`；只有 `OK` / `PARTIAL_FAILED` 且 `entryStatus.size()==entry_count` 时使用逐项状态，否则用 task 级状态填满每项。
+**完成路径**：`Wait(task_id, 0, result)` 用 SDK 默认超时；仅 `OK` / `PARTIAL_FAILED` 且 `entryStatus.size()==entry_count` 用逐项状态，否则用 task 状态填满每项。
 
 **错误映射**：
 
 | SDK 码 | 读/通用 | 写 |
 | --- | --- | --- |
 | `TIMEOUT` / `CQE_IO_TIMEOUT` | `RPC_TIMEOUT` | 同左 |
-| `CANCELED` | `TASK_CANCELED` | 同左 |
 | `NOT_FOUND` / `NOT_INITIALIZED` / `CONNECTION_ERROR` / `BUFFER_NOT_REGISTERED` / `RESOURCE_BUSY` / `CQE_RESOURCE_BUSY` / `ENTRY_DELETE_FAILED` / `ENTRY_RETRY_ADVISED` | `DFS_SERVICE_UNAVAILABLE` | 同左 |
 | `CQE_OUT_OF_CREATE_SIZE` | `NO_AVAILABLE_HANDLE` | 同左 |
 | `CQE_WRITE_FAULT` | `DFS_SERVICE_UNAVAILABLE` | `FILE_WRITE_FAIL` |
 | `CQE_UNRECOVERED_READ_ERROR` | `FILE_READ_FAIL` | 同左 |
 | `ENTRY_KEY_NOT_FOUND` / `ENTRY_DATA_NOT_EXIST` | `OBJECT_NOT_FOUND` | `FILE_WRITE_FAIL` |
 | `CQE_KEY_NOT_EXIST` | `OBJECT_NOT_FOUND` | `OBJECT_NOT_FOUND`（委托 `ToErrorCode`） |
-| `ENTRY_NO_RETRY_ADVISED` / `IN_PROGRESS` / `TASK_NOT_FOUND` / 未知码 | `INTERNAL_ERROR` | 同左 |
+| `CANCELED` / `ENTRY_NO_RETRY_ADVISED` / `IN_PROGRESS` / `TASK_NOT_FOUND` / 未知码 | `INTERNAL_ERROR` | 同左 |
 | `INVALID_ARGUMENT` | `INVALID_PARAMS` | 同左 |
 
 ### 3.2.4 GPU 写 staging
 
-`Client::WriteDfsReplicas`（`client_service.cpp:3135-3333`）：
+`Client::WriteDfsReplicas`（`client_service.cpp:3064-3262`）：
 
 1. 预扫描每个 key：`total_bytes`、`has_device_slice`。
 2. 满足 `has_device_slice && dfs_staging_allocator_ && UsesKvClient() && total_bytes>0`：从 arena 分配**一个连续块**，逐 slice `CopyToHost` 到递增偏移；失败 → `TRANSFER_FAIL`。
@@ -890,7 +893,7 @@ class KvClientObjectStorageAdapter final : public ObjectStorageAdapter {
 
 ## 3.3 shard-3：配置
 
-环境变量（`environment_variables.h:177`）：
+环境变量（`environment_variables.h:180`）：
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
@@ -929,8 +932,8 @@ bool UsesKvClient() const { return fs_adapter_type == "kvclient"; }
 
 - 注册由调用方完成；适配器只查表，不拷贝、不补齐、不 staging。
 - 适配器只做结构性守卫（key、iov 形状、连续性、总长、重复 key）；协议、超时、设备错误由 SDK 判定。
-- 读成功返回请求长度 N；后端比对 `*result == request.size`（`distributed_storage_backend.cpp:1078-1079`），不符 → `FILE_READ_FAIL`。
-- 写错误走 `ToWriteErrorCode`；读/通用错误走 `ToErrorCode`。
+- 读成功返回请求长度 N；后端比对 `*result == request.size`（`distributed_storage_backend.cpp:1086-1087`），不符 → `FILE_READ_FAIL`。
+- 写错误走 `PutBatch` 的局部 `to_error`；读/通用错误走 `ToErrorCode`。
 
 **注册粒度**：每个已注册 Region 被后续所有 I/O 复用；同一请求多次提交不重复注册。注销只在 `UnregisterMemory` 或析构。
 
@@ -938,18 +941,18 @@ bool UsesKvClient() const { return fs_adapter_type == "kvclient"; }
 
 | 位置 | 改动 |
 | --- | --- |
-| `master_service.h:2070` | 新增 `bool use_kvclient_{false};` |
-| `master_service.cpp:853-854` | `enable_dfs_ = ... \|\| UsesKvcs() \|\| UsesKvClient();` |
-| `:916-928` | kvclient 分支：拒绝 `recovery_enabled`；置位；不建 EFC target、不启淘汰 |
-| `:5078-5082` | descriptor 铸造：`use_kvcs_ \|\| use_kvclient_`，`object_size=aligned_size=value_length`、`shard_idx=-1` |
-| `:5236-5244` | `PrepareWriteStart` 门：`!use_kvcs_ && !use_kvclient_ && (!dfs_allocator_ \|\| ...)` |
-| `:6437-6456` | `EvictDiskReplicaImpl` 白名单两处 `(use_kvcs_ \|\| use_kvclient_)` |
+| `master_service.h:2089` | 新增 `bool use_kvclient_{false};` |
+| `master_service.cpp:844-845` | `enable_dfs_ = ... \|\| UsesKvcs() \|\| UsesKvClient();` |
+| `:907-919` | kvclient 分支：拒绝 `recovery_enabled`；置位；不建 EFC target、不启淘汰 |
+| `:5061-5063` | descriptor 铸造：`use_kvcs_ \|\| use_kvclient_`，`object_size=aligned_size=value_length`、`shard_idx=-1` |
+| `:5225` | `PrepareWriteStart` 门：`!use_kvcs_ && !use_kvclient_ && (!dfs_allocator_ \|\| ...)` |
+| `:6424-6445` | `EvictDiskReplicaImpl` 白名单两处 `(use_kvcs_ \|\| use_kvclient_)` |
 
-恢复门保持 `!use_kvcs_`；kvclient 与恢复的组合已在启动期拒绝，运行期走不到恢复路径。
+standby 恢复门保持 `!use_kvcs_`（`:3793`、`:4081`）；kvclient 与恢复的组合已在启动期拒绝，运行期走不到恢复路径。
 
 **不新增 nof 拒绝**：NOF 副本由 `nof_segment_manager_` 独立分配，从不进对象存储后端；`dfs_replica_num>0` 的写模式已由 `RELIABLE_MULTI_REPLICA` 逐层校验。
 
-**`InitDfsAllocatorFromEnvironment` kvclient 分支**（`:916-928`）：
+**`InitDfsAllocatorFromEnvironment` kvclient 分支**（`:907-919`）：
 
 ```cpp
 if (dfs_config.UsesKvClient()) {
@@ -971,22 +974,22 @@ if (dfs_config.UsesKvClient()) {
 
 | 层 | 改动 | 状态 |
 | --- | --- | --- |
-| 接线 | `real_client.cpp:1641-1653` 强制 `kDistributed`；`file_storage.cpp:162-166` 的 `enable_dfs` 与后端注入；`file_storage_config.cpp:238-245` 跳过本地目录校验 | PR1 |
-| 内存 | `Client::RegisterDfsMemory` / `UnregisterDfsMemory`（`:4622-4633`）+ `RealClient` 两处调用 | PR2 |
-| GPU 写 | `SetDfsStagingAllocator`（`real_client.cpp:1270`、teardown `:2023`）+ `WriteDfsReplicas` arena 分支（`:3202-3237`） | PR2 |
+| 接线 | `real_client.cpp:1642-1653` 强制 `kDistributed`；`file_storage.cpp:164-166` 的 `enable_dfs` 与后端注入；`file_storage_config.cpp:244-250` 跳过本地目录校验 | PR1 |
+| 内存 | `Client::RegisterDfsMemory` / `UnregisterDfsMemory`（`:4557-4569`）+ `RealClient` 两处调用 | PR2 |
+| GPU 写 | `SetDfsStagingAllocator`（`real_client.cpp:1271`、teardown `:2024`）+ `WriteDfsReplicas` arena 分支（`:3134-3166`） | PR2 |
 | 删除语义 | `BatchRemove` value-first | **【PR3】** 未落地 |
 
-`DistributedStorageBackend` 的对象分支（`BatchWrite:774-812`、`BatchReadOnce:1052-1089`、`BatchDeleteObjects:1122-1133`）与 KVCS/OSS/S3 共用，无 kvclient 特化。
+`DistributedStorageBackend` 的对象分支（`BatchWrite:776-812`、`BatchReadOnce:1063-1127`、`BatchDeleteObjects:1146-1157`）与 KVCS/OSS/S3 共用，无 kvclient 特化。
 
-**用户 buffer 注册**（`real_client.cpp:4892-4897`）：TE 注册成功后 `RegisterDfsMemory(buffer, registration_size)`，`permanent=false`；失败只记 `VLOG(1)`，不阻断 `register_buffer`。
+**用户 buffer 注册**（`real_client.cpp:4895-4899`）：TE 注册成功后 `RegisterDfsMemory(buffer, registration_size)`，`permanent=false`；失败只记 `VLOG(1)`，不阻断 `register_buffer`。
 
-**注销**（`:4919-4925`）：先 `UnregisterDfsMemory`；失败且不是 `NOT_SUPPORTED` 时 `LOG(ERROR)` 并返回错误，buffer 不得释放或重映射。
+**注销**（`:4922-4927`）：先 `UnregisterDfsMemory`；失败且不是 `NOT_SUPPORTED` 时 `LOG(ERROR)` 并返回错误，buffer 不得释放或重映射。
 
-**PR3 剩余**：`BatchRemove`（`:3996-4037`）改为先 `BatchDeleteObjects`，仅删 value 成功（含幂等 not-found）的 key 进入 `master_client_.BatchRemove`；失败项 value 与元数据同时保留。
+**PR3 剩余**：`BatchRemove`（`:3925-3966`）改为先 `BatchDeleteObjects`，仅删 value 成功（含幂等 not-found）的 key 进入 `master_client_.BatchRemove`；失败项 value 与元数据同时保留。
 
 ## 3.7 shard-7：构建与可选依赖
 
-### 3.7.1 SDK 检测（`mooncake-store/src/CMakeLists.txt:224-302`）
+### 3.7.1 SDK 检测（`mooncake-store/src/CMakeLists.txt:226-305`）
 
 - 先 pkg-config `kvclient`；否则 `find_path(kv_client.h)` + `find_library(kv_client/kv_transport)`，共用 `MOONCAKE_KVCLIENT_SDK_ROOT` hints。
 - `kv_transport` 可选。
@@ -1006,7 +1009,7 @@ endif()
 
 适配器进 `MOONCAKE_STORE_CLIENT_SOURCES`，不进 `MOONCAKE_STORE_SHARED_SOURCES`（后者喂给 `mooncake_store_master`，必须厂商无关）。
 
-宏与链接（`:762-769`）：
+宏与链接（`:763-770`）：
 
 ```cmake
 target_compile_definitions(mooncake_store_client_objects
@@ -1015,7 +1018,7 @@ target_link_libraries(mooncake_store_client_objects
                       PRIVATE Mooncake::kvclient)
 ```
 
-最终库再链一次（`:885-888`），因为 OBJECT 库 PRIVATE 链接不传递。KVClient 只需两处；`mooncake_store_master` 不链 SDK。
+最终库再链一次（`:886-889`），因为 OBJECT 库 PRIVATE 链接不传递。KVClient 只需两处；`mooncake_store_master` 不链 SDK。
 
 ### 3.7.3 厂商类型隔离
 
@@ -1025,9 +1028,9 @@ target_link_libraries(mooncake_store_client_objects
 | `kvclient_config.h` | 否 | 任何 TU |
 | `kvclient_object_storage_adapter.h` | 是 | 仅 SDK-enabled TU |
 
-工厂分支（`storage_backend.cpp:6783-6792`）在 `#ifdef MOONCAKE_HAVE_KVCLIENT_SDK` 内创建适配器，`#else` 返回 `NOT_SUPPORTED`。
+工厂分支（`storage_backend.cpp:7220-7229`）在 `#ifdef MOONCAKE_HAVE_KVCLIENT_SDK` 内创建适配器，`#else` 返回 `NOT_SUPPORTED`。
 
-### 3.7.4 测试目标（`tests/CMakeLists.txt:502-509`）
+### 3.7.4 测试目标（`tests/CMakeLists.txt:501-506`）
 
 ```cmake
 if(MOONCAKE_KVCLIENT_SDK_FOUND)
@@ -1038,7 +1041,7 @@ if(MOONCAKE_KVCLIENT_SDK_FOUND)
 endif()
 ```
 
-无 SDK 时 `distributed_storage_config_test` 定义 `MOONCAKE_KVCLIENT_TEST_NO_SDK=1`（`:417-421`），激活 `KvClientFactoryReturnsNotSupportedWithoutSdk`。
+无 SDK 时 `distributed_storage_config_test` 定义 `MOONCAKE_KVCLIENT_TEST_NO_SDK=1`（`:421-424`），激活 `KvClientFactoryReturnsNotSupportedWithoutSdk`。
 
 > CI 不设置 `MOONCAKE_KVCLIENT_SDK_ROOT`，适配器 TU 在 CI 中永不编译。
 
@@ -1048,40 +1051,27 @@ endif()
 
 层级：**单元** = fake SDK；**集成** = Mooncake 端到端；**真机** = 需硬件。
 
-## 4.1 适配器单元测试（20 个，已落地）
+## 4.1 适配器单元测试（5 个，已落地）
 
-基建：`FakeKvClient` 继承 `kv::KvClient`，记录 `query/load/store/delete/wait/register/unregister/shutdown` 调用与参数，可注入 submit / task / entry / register / unregister 失败。`Harness` 用注入构造函数创建适配器，并注册 4 KiB arena（`permanent=true`）；`Init()` 只校验配置。
+基建：`FakeKvClient` 继承 `kv::KvClient`，记录各调用与参数，可注入 submit / task / entry / register / unregister 失败；`RegisterRegions` 按输入顺序发单调 handle。`Harness` 用注入构造函数创建适配器并注册 4 KiB arena（`permanent=true`），`Init()` 只校验配置。
 
 | 测试 | 断言要点 |
 | --- | --- |
-| `InitRegistersArenaOnce` | 两条 Put 共用一次注册、同一 handle；`mrKey` 为空 |
-| `UnregisteredBufferIsRejected` | 未注册 buffer 的 Put/Get → `INVALID_PARAMS`；不提交 |
-| `StraddlingRangeIsRejected` | 跨越 region 末尾的 range → `INVALID_PARAMS` |
-| `MixedBatchSubmitsOnlyRegisteredEntries` | 已注册条目成功，未注册条目拒绝且不进 entries |
-| `RejectsEmptyKeyZeroLengthAndDuplicate` | 6 条混合请求；首项成功，重复/零长/空段/无 iov 全拒绝 |
-| `RejectsNonContiguousSegments` | 两段不连续 → `INVALID_PARAMS`，不提交 |
-| `AcceptsContiguousSegments` | 同一 buffer 切两段 → 合并为一个 32B region |
-| `ReadSucceeds` | 返回请求长度；handle 来自注册；不重复注册 |
-| `ReadMissIsObjectNotFound` | `PARTIAL_FAILED` + `ENTRY_KEY_NOT_FOUND` → `OBJECT_NOT_FOUND` |
-| `ExistsReturnsEntryCode` | `ENTRY_KEY_EXIST` → true；`ENTRY_KEY_NOT_EXIST` → false |
-| `UninitializedBatchFailsSafely` | Init 前 Put/Get/Exists 全失败且零 SDK 调用 |
-| `WaitTimeoutKeepsArenaRegistered` | `TIMEOUT` → `RPC_TIMEOUT`；不注销 |
-| `WithoutArenaEveryWriteIsRejected` | 无注册 Region → `INVALID_PARAMS`，不注册不提交 |
-| `ArenaRegistrationFailureRejectsWrites` | 注册失败 → 后续写拒绝 |
-| `ExternalRegionRegisteredOnceReusedAcrossBatches` | 外部 Region 注册一次，跨 3 批复用；注销一次 |
-| `ArenaCannotBeUnregisteredByCaller` | 对 permanent Region 调 `UnregisterMemory` 不调 SDK，区域仍可用 |
-| `ExternalRegistrationFailureRejectsWrites` | 外部注册失败 → 后续写拒绝 |
-| `UnregisteredRegionRejectsLaterWrites` | 注销后写 → `INVALID_PARAMS` |
-| `FailedUnregisterKeepsRegionAndIsRetryable` | 注销失败仍可用；重试成功（`unregister_calls_==2`） |
-| `DestructorUnregistersArena` | 析构批量注销一次，随后 `Shutdown` |
+| `ArenaRegisteredOnceAndReusedByPut` | 两条 Put 共用一次注册、同一 handle；`mrKey` 为空 |
+| `UnregisteredRangeIsRejected` | 未注册 buffer 与跨越 region 末尾的 range → `INVALID_PARAMS`；零 store/load |
+| `MixedBatchSubmitsOnlyRegisteredEntries` | 仅已注册条目进入 `StoreAsync`，未注册条目拒绝 |
+| `ExternalRegionLifecycle` | 外部 Region 注册后可写；注销后写 → `INVALID_PARAMS` |
+| `ArenaIsPermanentAndUnregisterFailureIsRetryable` | permanent Region 不调 SDK 注销；注销失败保留 Region 仍可用，重试成功（`unregister_calls_==2`） |
 
-## 4.2 配置测试（3 个，已落地）
+## 4.2 配置测试（5 个 kvclient 用例，已落地）
 
 | 用例 | 断言 |
 | --- | --- |
 | `ExplicitKvClientAdapterSelectsObjectStorage`（`:194-205`） | `fs_adapter_type=="kvclient"`、`UsesObjectStorage()`、`UsesKvClient()`、`!UsesKvcs()`、`Validate()` |
-| 默认配置（`:83`） | `!UsesKvClient()` |
-| `KvClientFactoryReturnsNotSupportedWithoutSdk`（`:207+`） | 无 SDK 构建下 `CreateStorageBackend` 返回 `NOT_SUPPORTED` |
+| `KvClientFactoryReturnsNotSupportedWithoutSdk`（`:207-220`） | 无 SDK 构建下 `CreateStorageBackend` 返回 `NOT_SUPPORTED` |
+| `KvClientRejectsMultiTenant`（`:309-314`） | `single_tenant=false` → `Validate()` 失败 |
+| `KvClientSkipsFilesystemRootChecks`（`:316-326`） | `fsdir` 为空或相对路径仍通过 `Validate()` |
+| `KvClientIsNotAValidAllocatorBackend`（`:328-335`） | `ValidateForAllocator()` 拒绝 |
 
 ## 4.3 待补用例
 
@@ -1102,7 +1092,7 @@ endif()
 ## 4.4 验收
 
 - §4.1 / §4.2 在 fake SDK 与无 SDK 两种构建下全部通过。
-- §4.3 单元缺口在 PR2 合入前补齐；集成用例随 PR3。
+- §4.3 单元缺口在后续 PR 补齐；集成用例随 PR3。
 - 既有 KVCS / oss / s3 / hf3fs / posix 回归通过。
 - 本地确认适配器 TU 真实编译（§3.7.1、§6.4）。
 
@@ -1141,9 +1131,9 @@ SDK 协议逐 entry 要求：`buffer_length != 0`、`buffer_length % 512 == 0`�
 
 | 环节 | 行为 |
 | --- | --- |
-| Master descriptor（`master_service.cpp:5080-5082`） | `object_size = aligned_size = value_length`，不对齐 |
-| 适配器 `RegisterMemory`（`:225-226`） | `region.size = 注册长度`，不补齐 |
-| 适配器提交（`:387-390`） | `region.size = N`，不补齐 |
+| Master descriptor（`master_service.cpp:5061-5063`） | `object_size = aligned_size = value_length`，不对齐 |
+| 适配器 `RegisterMemory`（`:213-223`） | `region.size = 注册长度`，不补齐 |
+| 适配器提交（`:385-389`） | `region.size = N`，不补齐 |
 
 对象路径不读取 `aligned_size`，所以对齐 descriptor 不会改变 wire 上的 `length`。
 
@@ -1151,11 +1141,11 @@ SDK 协议逐 entry 要求：`buffer_length != 0`、`buffer_length % 512 == 0`�
 
 ## 6.2 `CheckHealth` 不 override（D-2）
 
-- 基类默认返回 `NOT_SUPPORTED`（`object_storage_adapter.h:132-134`）。
-- 后端 `Init` 在 `enable_health_check` 为真时调用 `CheckHealth()`，失败即初始化失败（`distributed_storage_backend.cpp:255-265`）。
+- 基类默认返回 `NOT_SUPPORTED`（`object_storage_adapter.h:153-155`）。
+- 后端 `Init` 在 `enable_health_check` 为真时调用 `CheckHealth()`，失败即初始化失败（`distributed_storage_backend.cpp:260-266`）。
 - 开关默认 false（`MOONCAKE_DISTRIBUTED_HEALTH_CHECK`）。
 
-kvclient 后端下必须保持 false。适配器没有可上报的健康信息；伪造成 OK 会让开关变成假开关。
+kvclient 后端下必须保持 false；适配器没有可上报的健康信息。
 
 ## 6.3 SDK 基线
 
@@ -1199,7 +1189,7 @@ cd "$MC_BUILD" && ninja mooncake-store/src/CMakeFiles/mooncake_store_client_obje
 
 # 5) 确认编出的是当前代码
 nm -C "$MC_BUILD"/mooncake-store/src/CMakeFiles/mooncake_store_client_objects.dir/storage/distributed/kvclient/kvclient_object_storage_adapter.cpp.o \
-  | grep -E "RegisterMemory|FindHandle|ToWriteErrorCode"
+  | grep -E "RegisterMemory|FindHandle|UnregisterMemory"
 ```
 
 跑单测：第 3 步加 `-DBUILD_UNIT_TESTS=ON`，然后 `ninja kvclient_object_storage_adapter_test && ctest -R KvClientAdapterTest`。

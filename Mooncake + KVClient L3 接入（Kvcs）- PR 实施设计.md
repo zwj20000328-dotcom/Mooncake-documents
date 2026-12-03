@@ -1,5 +1,7 @@
 # Mooncake + KVClient L3 接入（Kvcs）— 三个 PR 的实施设计
 
+> **历史归档，已被 v3 取代。** 本文保留设计期原貌，图表与描述不反映当前代码。以 `Mooncake + KVClient L3 接入（Kvcs）- v3.md` 为准。
+
 版本：v1.5　更新日期：2026-11-19
 对应设计文档：`Mooncake + KVClient L3 接入（Kvcs）- v3.md` v4.10
 代码核对基线：`Mooncake` main `46c5eca8`
