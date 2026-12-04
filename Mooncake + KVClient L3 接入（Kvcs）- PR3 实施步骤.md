@@ -1,7 +1,8 @@
 # Mooncake + KVClient L3 接入（Kvcs）— PR3 实施步骤
 
-版本：v2.1　日期：2026-12-03
-代码基线：`pr2-on-feat` @ `3a64f2f7`（= `Mooncake_l3_pr3` = `origin/PR3`），祖先 `cce78494`（`nrj868/feat/dfs-kvclient`）
+版本：v3.0　日期：2026-12-04
+代码基线：`Mooncake_l3_pr3` @ `d8436df5`（已推送 `origin/PR3`），基于 `pr2-on-feat` @ `6512481e`；feat 祖先 `cce78494`
+状态：**已实现并推送**。本文描述落地版，非设计稿。测试审计后的增删见 §4.6。
 对应设计：`PR 实施设计.md` §3（v1.5）、`v3.md` §2.2.3 / §3.6（v6.0）——两者的 PR3 描述已过期，以本文为准
 
 全文行号锚定上述基线，换基线后必须重新 grep。
@@ -19,16 +20,16 @@
 | `Remove` 走 batch | 已落地 | `client_service.cpp:3858-3865` |
 | `RemoveAll` / `RemoveByRegex` 拒绝 | 已落地 | `client_service.cpp:3887-3889`、`:3909-3911` |
 | `AttachHostId` 夹 `dfs_replica_num=1` | 已落地 | `client_service.cpp:552-562` |
-| **`BatchRemove` value-first** | **未落地** | `client_service.cpp:3931` 先删元数据，`:3945-3960` 才删 value |
-| **Client 级测试** | **未落地** | 文档 5 个用例名命中 0 |
+| **`BatchRemove` value-first** | **本 PR 落地** | `client_service.cpp:3925-3976`，+17/−7 |
+| **Client 级测试** | **本 PR 落地** | 新文件 380 行 9 例 + Master/config 补 3 例 |
 
-**⇒ 实际工作量 = 1 个函数 + 1 个测试文件 + 1 行 CMake。**
+**⇒ 实际改动 = 1 个函数 + 1 个测试文件 + 1 行 CMake + 3 个补充用例。**
 
 ### 文档偏差
 
 - §3.6.4 的 28 个适配器用例名全部不存在，实际仅 5 个 TEST（`kvclient_object_storage_adapter_test.cpp:171/194/217/231/252`）。根因：`3a64f2f7` 改为「一次注册长期持有」模型，`MakeCacheKey`、`RegisterBuffers`/`UnregisterBuffers`、`ToWriteErrorCode`、`Completion.terminal` 均已删除（命中 0）。「PR3 承接 19 个用例」不存在。
 - `v3.md` 已按本基线重锚（v6.0）；`PR 实施设计.md` 的 PR3 行号仍按旧基线。
-- 配置测试实为 5 个 kvclient 用例（`distributed_storage_config_test.cpp:195/209/309/317/329`，`:209` 受 `MOONCAKE_KVCLIENT_TEST_NO_SDK` 门控）。
+- 配置测试原有 5 个 kvclient 用例，审计后删 1 折 1 ⇒ **4 个**（`:195/209/309/317`，`:209` 受 `MOONCAKE_KVCLIENT_TEST_NO_SDK` 门控）。
 
 ## 2. 动机与语义
 
@@ -66,13 +67,13 @@
 
 ## 3. 步骤 1：改写 `Client::BatchRemove`
 
-唯一改动：`mooncake-store/src/client_service.cpp:3925-3966`。头文件不动。
+唯一生产改动：`mooncake-store/src/client_service.cpp:3925-3976`，**+17 / −7**。头文件不动。
 
-**现有函数已经是两段式**：① 算 `results` → ② 收集成功项到 `removed_keys` / `removed_indices` → ③ 对成功项再算一批并按原下标回填。value-first 只需**交换 ① 和 ③ 的调用对象**，骨架、变量名、`reserve`、条数守卫全部不动。
+**现有函数本就是两段式**：① 算 `results` → ② 收集成功项到 `removed_keys` / `removed_indices` → ③ 对成功项再算一批并按原下标回填。value-first 只需**交换 ① 和 ③ 的调用对象**，骨架、变量名、`reserve`、收集循环全部不动。
 
-改动共 3 处：
+落地共 4 处：
 
-**① 第一段（`:3931`）**——按后端选调用对象：
+**① 分支判定 + 第一段（`:3931-3935`）**：
 
 ```cpp
     const bool value_first =
@@ -82,49 +83,45 @@
                                : master_client_.BatchRemove(keys, force);
 ```
 
-**② 收集循环（`:3938-3943`）**——value-first 下把幂等 not-found 也算成功项：
+**② 条数归一化（`:3937-3940`，review 后补）**：
 
 ```cpp
-    for (size_t i = 0; i < result_count; ++i) {
-        if (results[i] || (value_first &&
-                           results[i].error() == ErrorCode::OBJECT_NOT_FOUND)) {
-            removed_keys.emplace_back(keys[i]);
-            removed_indices.push_back(i);
-        }
+    if (value_first && results.size() != keys.size()) {
+        results.assign(keys.size(),
+                       tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
     }
 ```
 
-**③ 第二段（`:3945-3960`）**——门控与调用对象互换，回填逻辑逐字保留：
+`DeleteBatch` 是虚接口、无条数契约，`BatchDeleteObjects` 直接透传不归一化。若不补这段，短返回值会被 `std::min` **静默截断**：尾部 key 既不删元数据也不报错。DFS backend 另外 4 处调用点（`distributed_storage_backend.cpp:767/957/1030/1108`）都做了同样归一化，此处补齐以保持一致。
+
+**③ 第二段门控与调用对象（`:3954-3960`）**：
 
 ```cpp
     if (!removed_keys.empty() &&
-        (value_first || (dfs_storage_backend_ &&
-                         dfs_storage_backend_->UsesKvcs()))) {
+        (value_first ||
+         (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()))) {
         const auto deleted =
-            value_first ? master_client_.BatchRemove(removed_keys, force)
-                        : dfs_storage_backend_->BatchDeleteObjects(removed_keys);
-        if (deleted.size() != removed_keys.size()) {
-            for (size_t index : removed_indices) {
-                results[index] = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-            }
-        } else {
-            for (size_t i = 0; i < deleted.size(); ++i) {
-                results[removed_indices[i]] = deleted[i];
-            }
-        }
-    }
+            value_first
+                ? master_client_.BatchRemove(removed_keys, force)
+                : dfs_storage_backend_->BatchDeleteObjects(removed_keys);
 ```
+
+**④ 去掉覆盖条件（`:3967`）**——唯一一处逻辑改动：
+
+```cpp
+                results[removed_indices[i]] = deleted[i];   // 原为 if (!deleted[i]) ...
+```
+
+原来第二段只需覆盖失败项（成功项本就是成功）；现在 kvclient 第二段是元数据删除，**成功失败都必须覆盖**，否则 lease 拒绝会被静默丢弃。对 KVCS 无影响（写回成功是幂等）。
 
 **要点：**
 
-1. **`results` 语义随段变化**：value-first 下第一段是 value 删除结果，第二段用元数据结果**无条件覆盖**成功项。原来的 `if (!deleted[i])` 只覆盖失败项——必须去掉这个 `if`，否则元数据删除失败会被丢弃。这是唯一一处逻辑（而非调用对象）改动。
-2. **条数守卫自动复用**：原 `deleted.size() != removed_keys.size()` 现在守的是 master 返回条数；`result_count = std::min(...)` 守第一段。两者都不用改。
-   **前提**：value-first 下 `results` 长度由 provider 决定，若短于 `keys.size()`，`std::min` 会**静默丢掉尾部 key**（既不删元数据也不报错）。已核实 kvclient 的 `DeleteBatch` 全部 5 条返回路径都按入参定长（`kvclient_object_storage_adapter.cpp:270/272/278/284/287`，空批返空），`BatchDeleteObjects` 的未初始化分支同样定长（`distributed_storage_backend.cpp:1148-1152`）⇒ 当前安全。但 `DeleteBatch` 是虚函数，换 provider 时须重新确认；若要防御，在 ① 后加一句 `if (results.size() != keys.size())` 全项置 `INTERNAL_ERROR` 并早返回。
-3. **not-found 判断可省**：kvclient 适配器已把 `CQE_KEY_NOT_EXIST` 折叠成成功（`kvclient_object_storage_adapter.cpp:292-295`），所以 ② 的 `OBJECT_NOT_FOUND` 分支对 kvclient 是冗余防御。保留它是为了兼容其他 provider 的 `DeleteBatch` 语义（`MemoryObjectAdapter` 之类不折叠）。若只认 kvclient，② 可完全不改。
-4. `BumpKeyGenerations(keys)`（`:3927`）与 `RemoveHotKeys(removed_keys)`（`:3962`）**不动**。注意 `removed_keys` 现在装的是「第一段成功项」，value-first 下即「value 已删项」——若元数据删除失败，该 key 仍会被移出热缓存。这是**可接受的**：value 已不存在，缓存留着只会读到脏数据。
-5. 空 `keys`：`result_count = 0` ⇒ `removed_keys` 空 ⇒ 第二段跳过。第一段仍会发一次 0-key 调用，与旧代码行为一致。
+1. **收集循环未改**（`:3946-3951` 仍是 `if (results[i])`）。设计稿曾在此加 `OBJECT_NOT_FOUND` 分支，**已删除**：SDK `trans_task_utils.cc` 的 `ResultBufferEntryToStatus` 按 opType 分派，`ENTRY_KEY_NOT_FOUND`/`ENTRY_DATA_NOT_EXIST` 只在 `BATCH_STORE`/`BATCH_LOAD` 分支产生，**DELETE 分支只产 `ENTRY_DELETE_FAILED` 或 `IO_ERROR`**；加上 `CQE_KEY_NOT_EXIST` 已在适配器 `:293` 折叠 ⇒ `DeleteBatch` 永不返 `OBJECT_NOT_FOUND`，该分支是死代码。
+2. **`removed_indices` 不可用 `removed_keys.size()` 替代**。它是**稀疏**的（3 key 中间失败 ⇒ `[0,2]`），`size()` 只能做长度比较，做不了下标映射。已实验：改成 `results[i]` 后 `MixedBatchRetiresOnlyDeletedKeys` 失败。
+3. `BumpKeyGenerations(keys)`（`:3927`）与 `RemoveHotKeys(removed_keys)`（`:3972`）**不动**。`removed_keys` 现装「value 已删项」——元数据删除失败时该 key 仍移出热缓存，这是对的：value 已不存在，留缓存只会读脏数据。
+4. 空 `keys`：第一段仍发一次 0-key 调用，`removed_keys` 空 ⇒ 第二段跳过，与旧代码对称。
 
-**兼容性**：重复 key 适配器不去重（`:267-298`），3 个相同 key 全返 OK ⇒ 都进第二段 ⇒ master 第 1 成功、第 2/3 `OBJECT_NOT_FOUND`，与 `batch_remove_test.cpp:234-247` 一致。无 backend 时 `value_first=false` 且 `UsesKvcs()` 假 ⇒ 第二段跳过，退化为纯 master 删除，与现状等价。`results` 长度仍由第一段决定（`std::min` 保护），行为不变。
+**兼容性**：重复 key 适配器不去重，3 个相同 key 全返 OK ⇒ 都进第二段 ⇒ master 第 1 成功、第 2/3 `OBJECT_NOT_FOUND`，与 `batch_remove_test.cpp:234-247` 一致。无 backend 时第二段跳过，退化为纯 master 删除。
 
 ## 4. 步骤 2：Client 级测试
 
@@ -166,21 +163,60 @@ fake 适配器需补：override `DeleteBatch` 记录调用序列与入参、可�
 
 用 lease 制造「元数据删除必失败」，断言 fake 适配器收到 `DeleteBatch` 且 `ProbeKey` 仍 true ⇒ 唯一对应 value-first。`-Wl,--wrap` 先例仅限静态构建（`src/CMakeLists.txt:187-200`、`real_client_shutdown_test.cpp:17-31`）；`MasterClient` 无 virtual，`DistributedStorageBackend` 的 `BatchDeleteObjects`/`UsesKvClient` 非虚，均无法子类打桩。
 
-### 4.5 用例清单
+### 4.5 用例清单（落地 9 个）
 
 | 用例 | 构造 → 断言 |
 | --- | --- |
 | `ValueFirstDeleteOrder` | DFS-only 对象 → `Query` 授 lease → `BatchRemove(force=false)`：返 `OBJECT_HAS_LEASE`，适配器收到 `DeleteBatch`，`ProbeKey` 仍 true |
-| `ValueDeleteMissIsSuccess` | 注入 value 删除返 `OBJECT_NOT_FOUND`：整体成功，`ProbeKey` false |
-| `ValueDeleteFailureKeepsBoth` | 注入 `DFS_SERVICE_UNAVAILABLE`：返该错误，`ProbeKey` 仍 true，master 未收到该 key |
+| `ValueDeleteFailureKeepsBoth` | 注入 `DFS_SERVICE_UNAVAILABLE`：返该错误，两侧保留；清注入后重试成功 |
+| `MixedBatchRetiresOnlyDeletedKeys` | 3 key 注入 1 个失败 ⇒ provider 收全部 3 个、master 只收 2 个，下标与错误正确回填 |
 | `RemoveAllAndRegexAreNotSupported` | 两接口 `NOT_SUPPORTED`，`ProbeKey` 不变，适配器零调用 |
-| `MissReconcileEvictsDfsReplica` | 从适配器抹掉 value（不经 Client）→ `Query`+`Get` 返 `OBJECT_NOT_FOUND` → `ProbeKey` false |
-| `ShortProviderResultDoesNotDropKeys` | `DeleteBatch` 返回条数 < keys.size() ⇒ 尾部 key 不得被静默丢弃（当前 kvclient 不会发生；若加了 §3 要点 2 的防御则断言全项 `INTERNAL_ERROR`） |
-| `MixedBatchRetiresOnlyDeletedKeys` | 3 key 注入 1 个失败 ⇒ 只 2 个进 master，下标与错误正确回填 |
-| `KvcsKeepsMetadataFirst` | `fs_adapter_type="kvcs-lowlevel"` ⇒ master 先于 provider 删除 |
 | `DuplicateKeysKeepPerKeyResults` | 3 个相同 key ⇒ 第 1 成功、第 2/3 `OBJECT_NOT_FOUND` |
+| `EmptyBatchReturnsNoResults` | 空批返空；第一段仍调一次空 `DeleteBatch` |
+| `ShortProviderResultFailsEveryKey` | `short_delete_result=true` ⇒ 全项 `INTERNAL_ERROR`，三个 key 元数据均保留 |
+| `MissReconcileEvictsDfsReplica` | 从适配器抹掉 value（不经 Client）→ `Query`+`Get` 返 `OBJECT_NOT_FOUND` → `ProbeKey` false |
+| `KvcsKeepsMetadataFirst` | `fs_adapter_type="kvcs-lowlevel"` ⇒ provider **零调用**，value 仍在（与第 1 条恰好相反） |
 
-前 5 个对齐设计文档，后 4 个补覆盖步骤 1 的守卫。
+### 4.6 测试审计（2026-12-04，覆盖 PR1~3 而非仅 PR3）
+
+对全部 kvclient 测试做了一轮审计：3 层并行分析 + 每条发现对抗性验证，19 条提案**驳回 6 条**。
+
+**删除 2 个（均经实验证明）**
+
+| 用例 | 为什么删 |
+| --- | --- |
+| `AbsentValueIsFoldedIntoSuccessByAdapter`（原 `ValueDeleteMissIsSuccess`） | fake 的 `DeleteBatch`（`kvclient_client_remove_test.cpp:59-74`）**根本不查 `objects`**，不在 `delete_errors` 里就无条件返成功 ⇒ `objects.erase("k")` 是惰性操作。实验：删掉该行测试照常通过。剩余断言与 `MixedBatchRetiresOnlyDeletedKeys` 同分支。真正的折叠在 SDK 适配器，fake 完全绕开 |
+| `DistributedStorageConfigValidationTest.KvClientIsNotAValidAllocatorBackend` | `Validate()==true` 已被另两个 kvclient 用例断言；`ValidateForAllocator()==false` 是 `UsesObjectStorage()` 通用行为，OSS 孪生测试覆盖同一行。**删除+折叠**：把该断言并入 `KvClientSkipsFilesystemRootChecks`（必须折叠——若 `"kvclient"` 从 `UsesObjectStorage()` 摘掉，OSS 测试仍绿，只有 kvclient 断言能抓到） |
+
+**新增 3 个（均无 SDK 依赖、CI 执行，且做过变异验证）**
+
+| 用例 | 守护 | 变异验证 |
+| --- | --- | --- |
+| `MasterServiceTest.KvClientObjectStorageRejectsRecovery` | kvclient + oplog 启动期 throw（`master_service.cpp:908-913`） | 删 throw → 失败 ✅ |
+| `MasterServiceTest.KvClientAdapterAloneEnablesDfs` | 仅设 adapter 即启用 DFS（`:844-845`） | 删 `\|\| UsesKvClient()` → 失败 ✅ |
+| `FileStorageConfigTest.RemoteObjectStorageSkipsLocalPathChecks` | 远端对象存储跳过本地路径校验（`file_storage_config.cpp:244-251`） | 自带 posix 对照，同配置必须失败 ✅ |
+
+**驳回的关键提案（不要日后又加回来）**
+
+- `EmptyBatchReturnsNoResults` / `DuplicateKeysKeepPerKeyResults` **不删**：与 `batch_remove_test` 走**不同 backend、不同分支**（后者从不设 DFS backend）。断言相似 ≠ 路径相同。
+- `Client::RegisterDfsMemory` / `UnregisterDfsMemory` 转发**不补**：6 行纯 pass-through，测它等于测参数有没有传过去，同义反复；permanent 语义已由适配器测试覆盖。
+- `DeleteBatch` 空 key / `PutBatch` 重复 key **不补**：feature 之前就存在、PR1~3 未改动，超出范围。
+
+**已知未覆盖（需单独立项，不混入本 PR）**
+
+- 适配器 10 项缺口（`GetBatch` 快乐路径与错误映射、`Exists` 三分支、`DeleteBatch` 折叠、`PutV` 多 iovec 合并、`PutBatch` 写向错误覆盖与提交失败、`RegisterMemory` 结果校验、`waitForCompletion` 异常、析构注销）——**全部需要 FakeKvClient，CI 不执行**。
+- arena staging 与 RealClient buffer 钩子：**可**在无 SDK 下测（`FakeAcceleratorDevice` + `AcceleratorDeviceRegistrar` 可全局注册，见 `runtime_accelerator_test.cpp:10`；RealClient 经 friend 可注入 fake backend），但需新建 fixture、跨文件注册全局设备，改动面远超本次清理。
+
+### 4.7 用例总数
+
+| 文件 | 用例数 | CI 执行 |
+| --- | --- | --- |
+| `kvclient_client_remove_test.cpp` | 9 | ✅ |
+| `kvclient_object_storage_adapter_test.cpp` | 5 | ❌ SDK 门控 |
+| `distributed_storage_config_test.cpp`（kvclient 部分） | 4 | ✅（1 个仅无 SDK 时启用） |
+| `master_service_test.cpp`（kvclient 部分） | 2 | ✅ |
+| `file_storage_config_test.cpp`（新增） | 1 | ✅ |
+| **合计** | **21** | **16 个在 CI 跑** |
 
 ## 5. 步骤 3：CMake
 
@@ -241,9 +277,8 @@ WSL 坑（详见记忆 `kvclient-sdk-local-build`）：MSYS 改写路径/变量�
 | 项 | 标准 |
 | --- | --- |
 | value-first 顺序 | provider 删除先于 master；lease 拒绝时 value 已删、元数据保留 |
-| 幂等 not-found | value 返 `OBJECT_NOT_FOUND` 仍删元数据，整体成功 |
 | value 删除失败 | 该 key 两者保留可重试，其他 key 不受影响 |
-| 条数守卫 | 第二段返回条数不符 ⇒ 该批全项 `INTERNAL_ERROR`；第一段短于入参时不得静默丢 key（见 §3 要点 2） |
+| 条数守卫 | 第一段短于入参 ⇒ 全项 `INTERNAL_ERROR`（`:3937-3940`）；第二段条数不符 ⇒ 该批全项 `INTERNAL_ERROR` |
 | 下标回填 | 混合批次逐项结果与入参下标严格对应 |
 | KVCS 不回归 | 仍 metadata-first；KVCS / oss / s3 / hf3fs / posix 测试全绿 |
 | 批量删除门控 | kvclient 下 `NOT_SUPPORTED`，元数据完全未变 |
@@ -251,18 +286,35 @@ WSL 坑（详见记忆 `kvclient-sdk-local-build`）：MSYS 改写路径/变量�
 | 热缓存 | `BumpKeyGenerations` 覆盖全部 key；`RemoveHotKeys` 覆盖第一段成功项（value-first 下即 value 已删项） |
 | 空批 / 重复 key | 与既有 `batch_remove_test` 一致 |
 | **测试在 CI 真实执行** | 新目标不在 SDK 门控内，无 SDK 构建下可编译并通过 |
+| Master 门控 | kvclient + oplog 启动期 throw；仅设 adapter 即启用 DFS |
+| 远端存储配置 | kvclient 下 `FileStorageConfig::Validate` 跳过本地路径校验 |
+
+**实测结果（2026-12-04）**
+
+| 套件 | 结果 |
+| --- | --- |
+| `kvclient_client_remove_test`（带 SDK / 无 SDK 各一次） | 9/9 ✅ |
+| `master_service_test` | 133/133 ✅ |
+| `distributed_storage_config_test` | 16/16 ✅ |
+| `file_storage_config_test` | 15/15 ✅ |
+| `batch_remove_test`（既有回归） | 7/7 ✅ |
+| clang-format-20 | 全部改动文件 0 违规 |
+| pre-commit（PR 范围） | 全部 Passed |
 
 ## 9. 已知限制（写进 PR 描述）
 
 PR3 新增/保留的两条：**H2 并发 Put 窗口**（§2.2）、**H3 绕过 Client 的元数据删除**（§2.3）。
 
+**H1 的措辞必须硬**（外部 review 指出，已采纳）：lease 保护的是**数据本身**（`lease.h:16-18` 注释），value 先删对 lease 持有者是**契约违约**，不能淡化为「短暂缺失」。提交说明已写明「a lease no longer protects the value」。用户决定保持现状，不做 tombstone —— 现有 `MarkRemovedAndPersist` 全锁在 `enable_ha_ && enable_oplog_` 之后，而 kvclient 启动期就拒绝 oplog，需给非 HA 路径新造机制 + 新 RPC，属独立 RFC。
+
 其余承自 PR1/PR2，详见 `v3.md` §5：无 key 枚举、无容量管理与淘汰、512B 对齐属调用方契约（D-1）、`enable_health_check` 须为 false（D-2）、多 slice host 读被拒、截断读不可检测、无可观测性、不支持恢复。
 
 ## 10. PR 提交
 
-- 标题：`[Store] Adopt value-first delete for the kvclient backend`
+- 实际提交：`d8436df5` **`[Store] Remove kvclient values before their metadata`**（已推送 `origin/PR3`，fast-forward 后又 `--force-with-lease` 补 DCO）
 - 用 `.github/pull_request_template.md`；Module 选 Mooncake Store；**Merge Priority 建议 P1**（现有部署删除会永久泄漏 L3），而非模板默认 P2。
 - < 500 LOC 不触发 RFC；开 PR 前检查是否已有 issue / open PR 覆盖。
-- **不加 AI 的 `Signed-off-by`**，DCO 由人类作者签；归属用 `Co-authored-by:`。
+- **不加 `Co-authored-by: Claude`**（用户 2026-12-04 明确要求，优先于 `AGENTS.md`）。
+- DCO 由人类作者签。本次经用户明确授权后 `--amend -s` 补签，身份 `zhangwenjun <zwj20000328@gmail.com>`。
 - 提交前 `git diff` 复核 + PR 范围 pre-commit。
 - 描述必须写明 §2.2 trade-off 与 §2.3 限制，不能宣称无副作用。

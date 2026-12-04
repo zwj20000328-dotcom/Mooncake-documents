@@ -1,13 +1,13 @@
 # Mooncake + KVClient L3 接入（Kvcs）— PR3 串讲文档
 
-版本：v1.0　日期：2026-12-04
+版本：v2.0　日期：2026-12-04（测试审计后）
 
 ## 基线
 
 | 项 | 值 |
 | --- | --- |
 | 分支 | `Mooncake_l3_pr3` @ `d8436df5`，基于 `pr2-on-feat` @ `6512481e` |
-| 改动 | 3 个文件，+398 / −7 |
+| 改动 | 已推送提交 3 文件 +398/−7；审计后工作区另有 4 个测试文件 +34/−19 |
 | 前置 | PR1 控制面、PR2 数据面 |
 | 行号 | 指向当前工作区 |
 
@@ -60,8 +60,16 @@ sequenceDiagram
 | 文件 | + | − | 改动 |
 | --- | ---: | ---: | --- |
 | [client_service.cpp:3925-3976](../Mooncake/mooncake-store/src/client_service.cpp#L3925-L3976) | 17 | 7 | `BatchRemove` 两段调换，加条数守卫 |
-| [kvclient_client_remove_test.cpp](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp) | 380 | 0 | 新增，10 个用例 |
+| [kvclient_client_remove_test.cpp](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp) | 368 | 0 | 新增，9 个用例（审计删 1） |
 | [tests/CMakeLists.txt:426](../Mooncake/mooncake-store/tests/CMakeLists.txt#L426) | 1 | 0 | 注册测试目标 |
+
+审计后补充（覆盖 PR1~3，非仅 PR3）：
+
+| 文件 | 改动 |
+| --- | --- |
+| [master_service_test.cpp:230](../Mooncake/mooncake-store/tests/master_service_test.cpp#L230) | +2 例：oplog 启动拒绝、仅设 adapter 即启用 DFS |
+| [file_storage_config_test.cpp:342](../Mooncake/mooncake-store/tests/file_storage_config_test.cpp#L342) | +1 例：远端存储跳过本地路径校验 |
+| [distributed_storage_config_test.cpp:317](../Mooncake/mooncake-store/tests/distributed_storage_config_test.cpp#L317) | 删 1 例并把其独有断言折叠进 `KvClientSkipsFilesystemRootChecks` |
 
 ## 2.2 `BatchRemove`
 
@@ -110,22 +118,29 @@ if (value_first && results.size() != keys.size()) {
 
 ### 测试结果
 
-无 SDK 构建（与 CI 一致），10 个用例全部通过。
+无 SDK 构建（与 CI 一致），9 个用例全部通过。
 
 | 用例 | 操作 | 断言 |
 | --- | --- | --- |
 | [L224](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L224) `ValueFirstDeleteOrder` | `Query` 授 lease 后 `BatchRemove` | 返回 `OBJECT_HAS_LEASE`；value 已删；元数据保留 |
-| [L240](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L240) `AbsentValueIsFoldedIntoSuccessByAdapter` | 先抹掉 value，再 `BatchRemove` | 整体成功；元数据已删 |
-| [L252](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L252) `ValueDeleteFailureKeepsBoth` | 注入 `DFS_SERVICE_UNAVAILABLE`，再重试 | 首次返回该错误，value 与元数据都保留；重试成功 |
-| [L271](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L271) `MixedBatchRetiresOnlyDeletedKeys` | 3 个 key，其中 1 个注入失败 | 仅失败的 key 保留元数据；结果下标与入参一致；适配器只被调用 1 次 |
-| [L293](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L293) `RemoveAllAndRegexAreNotSupported` | 调 `RemoveAll`、`RemoveByRegex` | 均返回 `NOT_SUPPORTED`；适配器零调用；对象不变 |
-| [L311](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L311) `DuplicateKeysKeepPerKeyResults` | 同一 key 传 3 次 | 第 1 项成功，第 2、3 项 `OBJECT_NOT_FOUND` |
-| [L324](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L324) `EmptyBatchReturnsNoResults` | 传空列表 | 返回空；适配器收到 1 次空调用 |
-| [L331](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L331) `ShortProviderResultFailsEveryKey` | 让适配器少返回一条结果 | 3 个 key 全部返回 `INTERNAL_ERROR`；元数据全部保留 |
-| [L349](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L349) `MissReconcileEvictsDfsReplica` | 抹掉 value 后 `Get` | `Get` 返回 `OBJECT_NOT_FOUND`；元数据被清除 |
-| [L364](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L364) `KvcsKeepsMetadataFirst` | 换成 `kvcs-lowlevel` 后端，授 lease 后 `BatchRemove` | 返回 `OBJECT_HAS_LEASE`；value 未删；适配器零调用 |
+| [L240](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L240) `ValueDeleteFailureKeepsBoth` | 注入 `DFS_SERVICE_UNAVAILABLE`，再重试 | 首次返回该错误，两侧保留；重试成功 |
+| [L259](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L259) `MixedBatchRetiresOnlyDeletedKeys` | 3 个 key，其中 1 个注入失败 | 仅失败 key 保留元数据；下标一致；适配器只调 1 次 |
+| [L281](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L281) `RemoveAllAndRegexAreNotSupported` | 调 `RemoveAll`、`RemoveByRegex` | 均 `NOT_SUPPORTED`；适配器零调用；对象不变 |
+| [L299](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L299) `DuplicateKeysKeepPerKeyResults` | 同一 key 传 3 次 | 第 1 项成功，第 2、3 项 `OBJECT_NOT_FOUND` |
+| [L312](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L312) `EmptyBatchReturnsNoResults` | 传空列表 | 返回空；适配器收到 1 次空调用 |
+| [L319](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L319) `ShortProviderResultFailsEveryKey` | 让适配器少返回一条结果 | 3 个 key 全 `INTERNAL_ERROR`；元数据全保留 |
+| [L337](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L337) `MissReconcileEvictsDfsReplica` | 抹掉 value 后 `Get` | `Get` 返 `OBJECT_NOT_FOUND`；元数据被清除 |
+| [L352](../Mooncake/mooncake-store/tests/kvclient_client_remove_test.cpp#L352) `KvcsKeepsMetadataFirst` | 换 `kvcs-lowlevel`，授 lease 后 `BatchRemove` | 返回 `OBJECT_HAS_LEASE`；value 未删；适配器零调用 |
 
-前 4 个锁定 PR3 的删除顺序，第 5 至 8 个锁定 `BatchRemove` 的边界行为，后 2 个锁定基线已有的行为。
+前 3 个锁定 PR3 的删除顺序，中间 4 个锁定 `BatchRemove` 边界行为，后 2 个锁定基线已有行为。
+
+另有 3 个补充用例（同样无 SDK、CI 执行）：
+
+| 用例 | 断言 |
+| --- | --- |
+| [master_service_test.cpp:230](../Mooncake/mooncake-store/tests/master_service_test.cpp#L230) `KvClientObjectStorageRejectsRecovery` | kvclient + oplog 构造 `MasterService` 抛 `std::invalid_argument` |
+| [master_service_test.cpp:241](../Mooncake/mooncake-store/tests/master_service_test.cpp#L241) `KvClientAdapterAloneEnablesDfs` | 不设 `MOONCAKE_ENABLE_DFS`，仅设 adapter ⇒ `EnableDfs` 为真 |
+| [file_storage_config_test.cpp:342](../Mooncake/mooncake-store/tests/file_storage_config_test.cpp#L342) `RemoteObjectStorageSkipsLocalPathChecks` | kvclient 下空路径 `Validate()` 通过；换 posix 同配置必须失败 |
 
 ### 测试有效性
 
@@ -133,14 +148,40 @@ if (value_first && results.size() != keys.size()) {
 
 | 临时改动 | 失败的用例 | 通过 |
 | --- | --- | --- |
-| 改回「先删元数据」 | `ValueFirstDeleteOrder`、`AbsentValueIsFoldedIntoSuccessByAdapter`、`ValueDeleteFailureKeepsBoth`、`MixedBatchRetiresOnlyDeletedKeys`、`ShortProviderResultFailsEveryKey`、`EmptyBatchReturnsNoResults` | 其余 4 个 |
-| 只去掉条数守卫 | `ShortProviderResultFailsEveryKey` | 其余 9 个 |
+| 改回「先删元数据」 | `ValueFirstDeleteOrder`、`ValueDeleteFailureKeepsBoth`、`MixedBatchRetiresOnlyDeletedKeys`、`ShortProviderResultFailsEveryKey`、`EmptyBatchReturnsNoResults` | 其余 4 个 |
+| 只去掉条数守卫 | `ShortProviderResultFailsEveryKey` | 其余 8 个 |
+| 删掉 Master 的 oplog throw | `KvClientObjectStorageRejectsRecovery` | — |
+| 删掉 `\|\| UsesKvClient()` 启用门 | `KvClientAdapterAloneEnablesDfs` | — |
+
+### 测试审计（2026-12-04）
+
+对 PR1~3 全部 kvclient 测试做了一轮审计（3 层并行分析 + 逐条对抗性验证），19 条提案驳回 6 条。
+
+**删 2**：
+- `AbsentValueIsFoldedIntoSuccessByAdapter` —— fake 的 `DeleteBatch` 不查 `objects`，`objects.erase` 是惰性操作（删掉该行测试照常通过），剩余断言与 `MixedBatchRetiresOnlyDeletedKeys` 同分支。
+- `KvClientIsNotAValidAllocatorBackend` —— 断言三重重复；独有部分已折叠进 `KvClientSkipsFilesystemRootChecks`。
+
+**增 3**：见上表，均做过变异验证。
+
+**驳回**：`EmptyBatch` / `DuplicateKeys` 不删（与 `batch_remove_test` 走不同 backend 不同分支）；`RegisterDfsMemory` 转发不补（6 行 pass-through，同义反复）；`DeleteBatch` 空 key、`PutBatch` 重复 key 不补（feature 前既有，PR1~3 未改）。
+
+### 用例总数
+
+| 文件 | 用例数 | CI 执行 |
+| --- | ---: | --- |
+| `kvclient_client_remove_test.cpp` | 9 | ✅ |
+| `kvclient_object_storage_adapter_test.cpp` | 5 | ❌ SDK 门控 |
+| `distributed_storage_config_test.cpp`（kvclient） | 4 | ✅ |
+| `master_service_test.cpp`（kvclient） | 2 | ✅ |
+| `file_storage_config_test.cpp`（新增） | 1 | ✅ |
+| **合计** | **21** | **16 个在 CI 跑** |
 
 ### 未覆盖
 
 - `force=true` 的删除。
-- 真实 SDK 适配器：本测试用内存适配器代替，适配器自身的 5 个用例在 `kvclient_object_storage_adapter_test.cpp`，需要 SDK 才能编译。
-- 删除与并发写同时发生的情况。
+- 真实 SDK 适配器的 10 项行为（`GetBatch`、`Exists` 三分支、`DeleteBatch` 折叠、`PutV` 多 iovec、写向错误覆盖、提交失败、`RegisterMemory` 结果校验、`waitForCompletion` 异常、析构注销）——需 FakeKvClient，**CI 不执行**，应单独立项。
+- arena staging 与 RealClient buffer 钩子：**可**无 SDK 测（`FakeAcceleratorDevice` 可全局注册），但需新建 fixture，改动面大。
+- 删除与并发写同时发生的情况（即 H2 窗口）。
 
 ## 2.4 复现
 
